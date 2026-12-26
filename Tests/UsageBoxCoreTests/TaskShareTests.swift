@@ -44,6 +44,36 @@ final class TaskShareRankingTests: XCTestCase {
         }
     }
 
+    /// 유한하지 않은 값이 섞여도 멈추지 않고, 나머지의 비중을 낸다.
+    func test유한하지않은값에도멈추지않는다() {
+        for bad in [Double.infinity, -.infinity, .nan] {
+            XCTAssertEqual(TaskShareRanking.wholePercents([bad]), [0])
+            XCTAssertEqual(TaskShareRanking.state(for: [TaskAmount(key: "a", name: "a", amount: bad, lastUsed: 1)]), .empty)
+            XCTAssertEqual(rows([("가", 3), ("나쁨", bad), ("나", 1)]).map(\.percent), [75, 25])
+        }
+        let huge = Double.greatestFiniteMagnitude
+        XCTAssertEqual(TaskShareRanking.wholePercents([huge, huge]), [50, 50])
+        XCTAssertEqual(rows([("가", huge), ("나", huge), ("다", huge), ("라", huge), ("마", huge)]).reduce(0) { $0 + $1.percent }, 100)
+    }
+
+    func test겹친이름만갈라질때까지윗폴더를붙인다() {
+        func names(_ tasks: [(name: String, folder: String?)]) -> [String] {
+            TaskShareRanking.distinctNames(tasks.map {
+                TaskAmount(key: $0.folder ?? $0.name, name: $0.name, amount: 1, lastUsed: 0, folder: $0.folder)
+            })
+        }
+        XCTAssertEqual(names([("앱", "/봄/앱"), ("웹", "/봄/웹")]), ["앱", "웹"])
+        XCTAssertEqual(names([("앱", "/봄/일/앱"), ("앱", "/여름/일/앱/")]), ["앱 · 봄/일", "앱 · 여름/일"])
+        XCTAssertEqual(names([("앱", "/앱"), ("앱", "/봄/앱")]), ["앱", "앱 · 봄"])
+        XCTAssertEqual(names([("앱", "/봄/앱"), ("앱", "/봄/앱")]), ["앱", "앱"], "같은 폴더의 두 작업은 갈리지 않는다")
+        XCTAssertEqual(names([("앱", nil), ("앱", "/봄/앱")]), ["앱", "앱"], "제목은 건드리지 않는다")
+        // 기타로 묶여 보이지 않는 것과는 겹쳐도 붙이지 않는다.
+        let five = [40, 30, 20, 5, 4].enumerated().map { i, amount in
+            TaskAmount(key: "\(i)", name: i == 4 ? "앱0" : "앱\(i)", amount: Double(amount), lastUsed: 0, folder: "/\(i)/앱")
+        }
+        XCTAssertEqual(TaskShareRanking.state(for: five).rows.map(\.name), ["앱0", "앱1", "앱2", "기타 2개"])
+    }
+
     func test쓴것이없으면기록없음이다() {
         XCTAssertEqual(TaskShareRanking.state(for: []), .empty)
         XCTAssertEqual(TaskShareRanking.state(for: [TaskAmount(key: "a", name: "a", amount: 0, lastUsed: 1)]), .empty)
@@ -76,14 +106,14 @@ final class TokenWeightTests: XCTestCase {
     func test종류마다공개가격의비율을쓴다() {
         let t = TokenCounts(input: 100, cacheWrite: 100, longCacheWrite: 40, cacheRead: 1000, output: 10)
         XCTAssertEqual(TokenWeights.codex.amount(t), 405, accuracy: 1e-9, "100 + 75 + 80 + 100 + 50")
-        XCTAssertEqual(TokenWeights.claude(model: "claude-opus-5-6").amount(t), 1420, accuracy: 1e-9,
+        XCTAssertEqual(TokenWeights.claude(model: "claude-opus-5-6", prompt: 0).amount(t), 1420, accuracy: 1e-9,
                        "4 × (100 + 75 + 80 + 50 + 50)")
     }
 
     func test모델이름앞부분으로고른다() {
-        XCTAssertEqual(TokenWeights.claude(model: "claude-haiku-4-5-20251001"), .init(scale: 1, cacheRead: 0.1))
-        XCTAssertEqual(TokenWeights.claude(model: "claude-haiku-5-5"), .init(scale: 0.1, cacheRead: 0.1))
-        XCTAssertEqual(TokenWeights.claude(model: "처음 보는 모델"), .init(scale: 5, cacheRead: 0.1))
+        XCTAssertEqual(TokenWeights.claude(model: "claude-haiku-4-5-20251001", prompt: 200_000), .init(scale: 1, cacheRead: 0.1))
+        XCTAssertEqual(TokenWeights.claude(model: "claude-haiku-5-5", prompt: 100_000), .init(scale: 0.1, cacheRead: 0.1))
+        XCTAssertEqual(TokenWeights.claude(model: "처음 보는 모델", prompt: 0), .init(scale: 5, cacheRead: 0.1))
     }
 }
 
@@ -120,6 +150,15 @@ final class JSONLineTests: XCTestCase {
     func test아주깊게겹쳐도멈추지않는다() {
         let deep = String(repeating: "[", count: 200_000) + String(repeating: "]", count: 200_000)
         XCTAssertNotNil(members(#"{"a":\#(deep)}"#))
+    }
+
+    func test말이안되게큰수는버린다() {
+        func number(_ text: String) -> Double {
+            Array(text.utf8).withUnsafeBufferPointer { JSONLine($0).number(0 ..< $0.count) }
+        }
+        XCTAssertEqual(number("1234567"), 1_234_567)
+        XCTAssertEqual(number("null"), 0)
+        for digits in [20, 400, 100_000] { XCTAssertEqual(number(String(repeating: "9", count: digits)), 0, "\(digits)") }
     }
 
     func test시각을읽는다() {
@@ -272,7 +311,60 @@ final class TaskShareScannerTests: XCTestCase {
         XCTAssertEqual(scan(), ready(("가", 80), ("나", 20)))
     }
 
+    /// 토큰 수가 말이 안 되게 큰 줄이 있어도 앱이 멈추지 않고 나머지로 비중을 낸다.
+    func test토큰수가터무니없이길어도멈추지않는다() throws {
+        let broken = reply("a", id: "m1", output: 5).replacingOccurrences(
+            of: "\"output_tokens\":5", with: "\"output_tokens\":" + String(repeating: "9", count: 400))
+        XCTAssertGreaterThan(broken.utf8.count, 500)
+        try write(".claude/projects/p/a.jsonl", broken + reply("a", id: "m2", output: 60) + title("a", ai: "가"))
+        try write(".claude/projects/p/b.jsonl", reply("b", id: "m3", output: 40) + title("b", ai: "나"))
+        XCTAssertEqual(scan(), ready(("가", 60), ("나", 40)))
+    }
+
+    /// 하이쿠 5.5는 프롬프트(입력, 캐시 쓰기, 캐시 읽기의 합)가 10만을 넘는 요청이 5배다.
+    func test하이쿠의긴프롬프트는다섯배다() throws {
+        func use(_ session: String, _ id: String, input: Int, write: Int, read: Int, out: Int) -> String {
+            json(["type": "assistant", "sessionId": session, "timestamp": stamp(1), "message": [
+                "id": id, "model": "claude-haiku-5-5", "usage": [
+                    "input_tokens": input, "cache_creation_input_tokens": write,
+                    "cache_read_input_tokens": read, "output_tokens": out,
+                ],
+            ]])
+        }
+        // 가: 40,000 + 1.25 × 20,000 + 0.1 × 40,000 + 5 × 6,200 = 100,000. 프롬프트가 꼭 100,000이라 그대로다.
+        try write(".claude/projects/p/a.jsonl", use("a", "m1", input: 40_000, write: 20_000, read: 40_000, out: 6_200) + title("a", ai: "가"))
+        // 나: 읽기 10개만큼 넘었고 출력을 줄여 양은 거의 같다. 5배가 된다.
+        try write(".claude/projects/p/b.jsonl", use("b", "m2", input: 40_000, write: 20_000, read: 40_010, out: 6_200) + title("b", ai: "나"))
+        XCTAssertEqual(scan(), ready(("나", 83), ("가", 17)))
+    }
+
+    /// 이름이 같은 다른 폴더가 함께 보일 때만 윗폴더를 붙인다.
+    func test이름이같은폴더는윗폴더로구분한다() throws {
+        try write(".codex/sessions/a.jsonl", codex("/tmp/앱/가계부", [(50, 50, 1)]))
+        try write(".codex/sessions/b.jsonl", codex("/tmp/웹/가계부", [(30, 30, 1)]))
+        try write(".codex/sessions/c.jsonl", codex("/tmp/앱/여행 지도", [(20, 20, 1)]))
+        XCTAssertEqual(scan(.codex), ready(("가계부 · 앱", 50), ("가계부 · 웹", 30), ("여행 지도", 20)))
+
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 60, cwd: "/tmp/앱/가계부"))
+        try write(".claude/projects/p/b.jsonl", reply("b", id: "m2", output: 40, cwd: "/tmp/웹/가계부"))
+        XCTAssertEqual(scan(), ready(("폴더 · 가계부 · 앱", 60), ("폴더 · 가계부 · 웹", 40)))
+    }
+
     // MARK: - 코덱스
+
+    /// 캐시에 쓴 누적값만 줄어도 다시 시작한 것으로 본다.
+    func test캐시쓰기누적값이줄어도다시시작한것이다() throws {
+        func count(_ write: Int, _ output: Int, last: Int) -> String {
+            json(["type": "event_msg", "timestamp": stamp(1), "payload": ["type": "token_count", "info": [
+                "total_token_usage": ["input_tokens": write, "cached_input_tokens": 0,
+                                      "cache_write_input_tokens": write, "output_tokens": output],
+                "last_token_usage": ["input_tokens": 0, "cached_input_tokens": 0, "output_tokens": last],
+            ]]])
+        }
+        try write(".codex/sessions/a.jsonl", codex("/tmp/가", []) + count(100, 10, last: 10) + count(0, 30, last: 30))
+        try write(".codex/sessions/b.jsonl", codex("/tmp/나", [(10, 10, 1)]))
+        XCTAssertEqual(scan(.codex), ready(("가", 80), ("나", 20)))
+    }
 
     func test누적값은늘어난만큼만센다() throws {
         try write(".codex/sessions/2026/03/14/a.jsonl",
@@ -387,6 +479,29 @@ final class TaskShareScannerTests: XCTestCase {
         XCTAssertEqual(scan(scanner), ready(("가", 100)))
         XCTAssertGreaterThan(first, 0)
         XCTAssertGreaterThan(scanner.lastBytesRead, 0)
+    }
+
+    /// 이미 멈춘 훑기는 폴더도 뒤지지 않는다. 뒤졌다면 폴더가 없어진 것을 보고 읽은 자리를 잊는다.
+    func test이미멈췄으면폴더도보지않는다() throws {
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 5) + title("a", ai: "가"))
+        let scanner = TaskShareScanner(home: home.path)
+        _ = scan(scanner)
+        let fm = FileManager.default
+        try fm.moveItem(at: url(".claude"), to: url("잠시"))
+        XCTAssertNil(scanner.scan([.claude], now: now, isCancelled: { true }))
+        try fm.moveItem(at: url("잠시"), to: url(".claude"))
+        XCTAssertEqual(scan(scanner), ready(("가", 100)))
+        XCTAssertEqual(scanner.lastBytesRead, 0)
+    }
+
+    /// 읽지 않게 된 AI의 자료는 곧바로, 훑기가 멈췄어도 버린다.
+    func test뺀AI의자료는버린다() throws {
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 5) + title("a", ai: "가"))
+        let scanner = TaskShareScanner(home: home.path)
+        _ = scan(scanner)
+        XCTAssertNil(scanner.scan([.codex], now: now, isCancelled: { true }))
+        _ = scan(scanner)
+        XCTAssertGreaterThan(scanner.lastBytesRead, 0, "버렸으니 처음부터 다시 읽는다")
     }
 
     // MARK: - 읽지 않는 것

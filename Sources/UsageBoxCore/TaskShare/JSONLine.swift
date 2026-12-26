@@ -51,13 +51,14 @@ struct JSONLine {
         return (try? JSONSerialization.jsonObject(with: quoted, options: .fragmentsAllowed)) as? String
     }
 
-    /// 0 이상의 수로 바꾼다. 수가 아니거나 음수면 0.
+    /// 0 이상의 수로 바꾼다. 수가 아니거나 음수면 0. 토큰 수일 수 없을 만큼 큰 수도 깨진 값으로 보고 0.
     func number(_ span: Span) -> Double {
         var value = 0.0
         for i in span {
             let digit = bytes[i] &- 0x30
             guard digit <= 9 else { break }
             value = value * 10 + Double(digit)
+            if value > 1e15 { return 0 }
         }
         return value
     }

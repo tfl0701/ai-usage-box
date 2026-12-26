@@ -70,7 +70,8 @@ struct ClaudeLog {
                 }
             }
         }
-        let amount = TokenWeights.claude(model: model.flatMap(line.string) ?? "").amount(tokens)
+        let prompt = tokens.input + tokens.cacheWrite + tokens.cacheRead
+        let amount = TokenWeights.claude(model: model.flatMap(line.string) ?? "", prompt: prompt).amount(tokens)
         // 쓰는 도중의 줄에는 수가 덜 찼을 수 있어 큰 쪽을 남긴다.
         var use = uses[key] ?? Use(task: task, time: at, amount: amount)
         use.time = max(use.time, at)
@@ -116,8 +117,14 @@ struct ClaudeLog {
         return tasks.values.map { task in
             var task = task
             let title = titles[task.key]
-            task.name = [title?.custom, title?.automatic].compactMap { $0 }.first { !$0.isEmpty }
-                ?? TaskName.folder(folders[task.key]).map { "폴더 · \($0)" } ?? "제목 없는 작업"
+            if let name = [title?.custom, title?.automatic].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+                task.name = name
+            } else if let name = TaskName.folder(folders[task.key]) {
+                task.name = "폴더 · \(name)"
+                task.folder = folders[task.key]
+            } else {
+                task.name = "제목 없는 작업"
+            }
             return task
         }
     }
@@ -163,7 +170,10 @@ struct CodexLog {
 
         // 앞 대화를 이어받아 누적값이 0이 아닌 채 시작하거나 누적값이 다시 0부터 시작하면
         // 이번 한 번의 양만 센다.
-        let continues = total.map { now.input >= $0.input && now.output >= $0.output && now.cacheRead >= $0.cacheRead }
+        let continues = total.map {
+            now.input >= $0.input && now.cacheWrite >= $0.cacheWrite
+                && now.cacheRead >= $0.cacheRead && now.output >= $0.output
+        }
         let grown = continues == true ? now.grown(since: total!) : (last ?? now)
         total = now
         guard let at = time.flatMap(line.string).flatMap(LogTime.seconds), at > cutoff else { return }
@@ -196,7 +206,8 @@ struct CodexLog {
             let key = log.folder.map { ($0 as NSString).standardizingPath } ?? ""
             for use in log.uses {
                 var task = tasks[key] ?? TaskAmount(
-                    key: key, name: TaskName.folder(key) ?? "폴더 이름 없음", amount: 0, lastUsed: 0
+                    key: key, name: TaskName.folder(key) ?? "폴더 이름 없음", amount: 0, lastUsed: 0,
+                    folder: log.folder
                 )
                 task.amount += use.amount
                 task.lastUsed = max(task.lastUsed, use.time)

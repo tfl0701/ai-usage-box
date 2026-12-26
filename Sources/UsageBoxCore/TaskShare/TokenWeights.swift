@@ -57,7 +57,11 @@ struct TokenWeights: Equatable {
     ]
 
     /// 표에 없는 모델은 오퍼스 5의 가격으로 본다.
-    static func claude(model: String) -> TokenWeights {
-        claudePrices.first { model.hasPrefix($0.prefix) }?.weights ?? .init(scale: 5, cacheRead: 0.1)
+    /// - Parameter prompt: 요청 하나의 프롬프트 토큰(입력, 캐시 쓰기, 캐시 읽기의 합).
+    static func claude(model: String, prompt: Double) -> TokenWeights {
+        var weights = claudePrices.first { model.hasPrefix($0.prefix) }?.weights ?? .init(scale: 5, cacheRead: 0.1)
+        // 하이쿠 5.5는 프롬프트가 10만 토큰을 넘는 요청의 모든 가격이 5배다.
+        if model.hasPrefix("claude-haiku-5-5"), prompt > 100_000 { weights.scale *= 5 }
+        return weights
     }
 }

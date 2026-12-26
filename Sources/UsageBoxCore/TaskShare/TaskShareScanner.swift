@@ -31,28 +31,27 @@ public final class TaskShareScanner: TaskShareScanning {
     public func scan(
         _ providers: Set<Provider>, now: Date, isCancelled: () -> Bool
     ) -> [Provider: TaskShareState]? {
+        // 읽지 않게 된 AI의 자료는 멈추든 말든 먼저 버린다.
+        if !providers.contains(.claude) { claude = [:] }
+        if !providers.contains(.codex) { codex = [:] }
         let cutoff = now.timeIntervalSince1970 - Self.window
         let reader = LogReader()
         defer { lastBytesRead = reader.bytesRead }
         var out: [Provider: TaskShareState] = [:]
 
-        if providers.contains(.claude) {
+        if providers.contains(.claude), !isCancelled() {
             out[.claude] = scan(
                 folder: ".claude/projects", tracked: &claude, cutoff: cutoff, reader: reader, isCancelled: isCancelled,
                 pick: Self.withParents, make: { ClaudeLog(parts: $0.parts) },
                 read: { $0.read($1, since: cutoff) }, forget: { $0.forget(before: cutoff) }, tasks: ClaudeLog.tasks
             )
-        } else {
-            claude = [:]
         }
-        if providers.contains(.codex) {
+        if providers.contains(.codex), !isCancelled() {
             out[.codex] = scan(
                 folder: ".codex/sessions", tracked: &codex, cutoff: cutoff, reader: reader, isCancelled: isCancelled,
                 pick: { recent, _ in recent }, make: { _ in CodexLog() },
                 read: { $0.read($1, since: cutoff) }, forget: { $0.forget(before: cutoff) }, tasks: CodexLog.tasks
             )
-        } else {
-            codex = [:]
         }
         return isCancelled() ? nil : out
     }

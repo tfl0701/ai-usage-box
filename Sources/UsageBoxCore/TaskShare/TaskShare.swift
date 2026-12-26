@@ -8,6 +8,8 @@ struct TaskAmount: Equatable {
     /// 가중치를 준 토큰의 합. 비중을 내는 데만 쓴다.
     var amount: Double
     var lastUsed: TimeInterval
+    /// 이름이 폴더에서 왔으면 그 전체 경로. 화면에서 이름이 겹칠 때 구분하는 데만 쓴다.
+    var folder: String?
 }
 
 /// 화면에 보이는 한 줄.
@@ -93,26 +95,52 @@ enum TaskShareRanking {
     /// 많이 쓴 차례. 같으면 최근에 쓴 것이 먼저다.
     /// 넷까지는 그대로, 다섯부터는 앞의 셋과 «기타 N개»로 줄인다.
     static func state(for tasks: [TaskAmount]) -> TaskShareState {
-        let used = tasks.filter { $0.amount > 0 }.sorted {
+        let used = tasks.filter { $0.amount > 0 && $0.amount.isFinite }.sorted {
             if $0.amount != $1.amount { return $0.amount > $1.amount }
             if $0.lastUsed != $1.lastUsed { return $0.lastUsed > $1.lastUsed }
             return $0.key < $1.key
         }
         guard !used.isEmpty else { return .empty }
-        var shown = used.map { (name: $0.name, amount: $0.amount) }
-        if used.count > 4 {
-            let rest = used.dropFirst(3)
-            shown = shown.prefix(3) + [("기타 \(rest.count)개", rest.reduce(0) { $0 + $1.amount })]
+        let lead = used.count > 4 ? Array(used.prefix(3)) : used
+        // 가장 큰 것을 1로 두고 더해, 아무리 큰 값이어도 합이 넘치지 않게 한다.
+        let top = used[0].amount
+        var shown = zip(distinctNames(lead), lead).map { (name: $0, amount: $1.amount / top) }
+        let rest = used.dropFirst(lead.count)
+        if !rest.isEmpty {
+            shown.append(("기타 \(rest.count)개", rest.reduce(0) { $0 + $1.amount / top }))
         }
         let percents = wholePercents(shown.map(\.amount))
         return .ready(zip(shown, percents).map { TaskShareRow(name: $0.name, percent: $1) })
     }
 
+    /// 화면에 보일 이름. 이름이 같은 다른 폴더가 함께 보일 때만 윗폴더를 붙인다: `가계부 · 앱`
+    /// 바로 위도 같으면 갈라질 때까지 더 붙인다: `가계부 · 봄/앱`
+    static func distinctNames(_ tasks: [TaskAmount]) -> [String] {
+        func parents(_ path: String) -> [String] {
+            Array((path as NSString).standardizingPath.split(separator: "/").map(String.init).dropLast())
+        }
+        var names = tasks.map(\.name)
+        let folders = tasks.indices.filter { tasks[$0].folder != nil }
+        for (name, group) in Dictionary(grouping: folders, by: { tasks[$0].name }) {
+            let paths = Set(group.map { parents(tasks[$0].folder!) })
+            // 이름이 같으니 윗폴더까지 같으면 같은 폴더다. 붙여도 갈리지 않는다.
+            guard paths.count > 1 else { continue }
+            let depth = (1...paths.map(\.count).max()!).first { n in Set(paths.map { $0.suffix(n) }).count == paths.count }!
+            for i in group {
+                let above = TaskName.clean(parents(tasks[i].folder!).suffix(depth).joined(separator: "/"))
+                if !above.isEmpty { names[i] = "\(name) · \(above)" }
+            }
+        }
+        return names
+    }
+
     /// 합이 100인 정수 비율. 나머지가 큰 것부터 1씩 더하고, 조금이라도 쓴 것은 1 아래로 내리지 않는다.
     static func wholePercents(_ amounts: [Double]) -> [Int] {
-        let total = amounts.reduce(0, +)
-        guard total > 0 else { return amounts.map { _ in 0 } }
-        let exact = amounts.map { $0 / total * 100 }
+        // 유한하지 않은 값은 정수로 바꾸는 순간 앱이 멈추므로 없는 것으로 본다.
+        let finite = amounts.map { $0.isFinite ? max(0, $0) : 0 }
+        guard let top = finite.max(), top > 0 else { return amounts.map { _ in 0 } }
+        let total = finite.reduce(0) { $0 + $1 / top }
+        let exact = finite.map { $0 / top / total * 100 }
         var out = exact.map { max(1, Int($0)) }
         var left = 100 - out.reduce(0, +)
         let byRemainder = exact.indices.sorted {

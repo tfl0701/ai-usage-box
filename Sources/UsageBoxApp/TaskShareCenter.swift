@@ -29,9 +29,7 @@ final class TaskShareCenter {
     /// 켜고 끄거나 박스에 보이는 AI가 바뀌었을 때. 보이지 않는 AI의 기록은 읽지 않는다.
     func apply(isOn: Bool, items: [UsageItem]) {
         guard isOn else {
-            stop?.set()
-            stop = nil
-            again = false
+            cancel()
             scanner = nil
             providers = []
             shares = nil
@@ -39,10 +37,20 @@ final class TaskShareCenter {
         }
         let wanted = TaskShareScanner.supported.intersection(items.compactMap(\.builtin))
         guard shares == nil || wanted != providers else { return }
+        // 돌던 계산은 옛 목록으로 읽는 중이다. 멈추고 지금 목록으로 다시 돈다. 읽은 데까지는 이어서 쓴다.
+        cancel()
         providers = wanted
         let old = shares ?? [:]
         shares = Dictionary(uniqueKeysWithValues: wanted.map { ($0.rawValue, old[$0.rawValue] ?? .calculating) })
+        // 읽을 AI가 하나도 없으면 읽어 둔 제목도 남기지 않는다.
+        if wanted.isEmpty { scanner = nil }
         refresh()
+    }
+
+    private func cancel() {
+        stop?.set()
+        stop = nil
+        again = false
     }
 
     /// 늘어난 기록만 다시 읽는다. 꺼져 있으면 아무 일도 하지 않는다.
@@ -64,7 +72,7 @@ final class TaskShareCenter {
     }
 
     private func finish(_ found: [Provider: TaskShareState]?, flag: StopFlag) {
-        // 끈 뒤에 늦게 온 결과는 버린다.
+        // 멈춘 뒤에 늦게 온 결과는 버린다.
         guard stop === flag else { return }
         stop = nil
         if let found, var next = shares {

@@ -270,6 +270,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = "화면을 공유할 때 다른 사람도 볼 수 있어요."
             alert.addButton(withTitle: "켜기")
             alert.addButton(withTitle: "취소")
+            // Dock에 없는 앱이라 앞으로 가져오지 않으면 다른 앱의 창 뒤에 뜰 수 있다.
+            NSApp.activate(ignoringOtherApps: true)
             return alert.runModal() == .alertFirstButtonReturn
         }
         applyTaskShare()

@@ -402,6 +402,11 @@ final class BoxWindowController {
 
     /// 상세를 지금 값으로 처음부터 다시 잡는다.
     private func resetDetail() {
+        // 떠 있는 채로 한도만 보이는 크기를 거쳐 가면 한순간 튄다. 바로 새 모습으로 바꾼다.
+        if detailShown, shares != nil, let index = pointedIndex() {
+            placeTaskDetail(index)
+            return
+        }
         detailLimit = nil
         detailScroll = 0
         taskPanel = nil
@@ -610,18 +615,18 @@ final class BoxWindowController {
         let x = compact.x + BoxGeometry.slotCenterX(index, perRow: compactView.slotsInRow) - place.topLeft.x
         panel.tip = .init(x: min(max(x, edge), width - edge), isAtBottom: place.isAbove)
 
-        if panel != taskPanel || place.limit != detailLimit {
-            detailScroll = 0
-            taskPanel = panel
-            detailLimit = place.limit
-            layoutDetail()
-        }
+        detailScroll = 0
+        taskPanel = panel
+        detailLimit = place.limit
+        // 크기와 자리를 따로 바꾸면 위로 뒤집힌 상세가 한순간 튄다. 한 번에 바꾼다.
+        let margin = BoxMetrics.shadowMargin
         let height = place.limit ?? panel.height(for: model)
         let topLeft = work.toScreen(localTopLeft: place.topLeft)
-        detailPanel.setFrameOrigin(CGPoint(
-            x: topLeft.x - BoxMetrics.shadowMargin,
-            y: topLeft.y - height - BoxMetrics.shadowMargin
-        ))
+        detailHost.rootView = detailRoot()
+        detailPanel.setFrame(CGRect(
+            x: topLeft.x - margin, y: topLeft.y - height - margin,
+            width: width + margin * 2, height: height + margin * 2
+        ), display: true)
     }
 
     /// 화면 읽기가 짚을 칸을 지금 값에 맞춘다. 같은 AI의 칸은 그대로 두어 초점이 끊기지 않게 한다.

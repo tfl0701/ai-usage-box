@@ -9,12 +9,21 @@ import XCTest
 private final class SpyScanner: TaskShareScanning, @unchecked Sendable {
     private let lock = NSLock()
     private var calls: [Set<Provider>] = []
-    let gate = DispatchSemaphore(value: 0)
-    let started = DispatchSemaphore(value: 0)
+    let gate: DispatchSemaphore
+    let started: DispatchSemaphore
     let waits: Bool
+    private let name: String
+    private let onEnd: ((_ canceled: Bool) -> Void)?
     private(set) var sawCancel = false
 
-    init(waits: Bool = false) { self.waits = waits }
+    init(name: String = "지어낸 작업", waits: Bool = false, gate: DispatchSemaphore = .init(value: 0),
+         started: DispatchSemaphore = .init(value: 0), onEnd: ((Bool) -> Void)? = nil) {
+        self.name = name
+        self.waits = waits
+        self.gate = gate
+        self.started = started
+        self.onEnd = onEnd
+    }
 
     var asked: [Set<Provider>] { lock.lock(); defer { lock.unlock() }; return calls }
 
@@ -23,9 +32,10 @@ private final class SpyScanner: TaskShareScanning, @unchecked Sendable {
         started.signal()
         if waits { gate.wait() }
         sawCancel = isCancelled()
+        onEnd?(sawCancel)
         // 멈추라는 말을 듣지 못하고 끝까지 간 셈 친다. 받는 쪽이 버려야 한다.
         return Dictionary(uniqueKeysWithValues: providers.map {
-            ($0, .ready([TaskShareRow(name: "지어낸 작업", percent: 100)]))
+            ($0, .ready([TaskShareRow(name: name, percent: 100)]))
         })
     }
 }
@@ -90,6 +100,61 @@ final class TaskShareCenterTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         XCTAssertTrue(spy.sawCancel)
         XCTAssertNil(center.shares)
+    }
+
+    /// 켠 채 박스에서 클로드와 코덱스를 모두 끄면, 끈 것과 같이 멈추고 읽어 둔 것을 버린다.
+    /// 다시 켜면 새로 읽고, 그 사이 끝난 옛 계산은 끼어들지 않는다.
+    func test읽을AI를모두빼면멈추고버린다() {
+        weak var first: SpyScanner?
+        var made = 0
+        let gate = DispatchSemaphore(value: 0), started = DispatchSemaphore(value: 0)
+        let canceled = expectation(description: "멈춤을 들었다")
+        let center = TaskShareCenter {
+            made += 1
+            guard made == 1 else { return SpyScanner(name: "새 작업") }
+            let spy = SpyScanner(name: "옛 작업", waits: true, gate: gate, started: started) { if $0 { canceled.fulfill() } }
+            first = spy
+            return spy
+        }
+        center.apply(isOn: true, items: four)
+        started.wait()
+        center.apply(isOn: true, items: [UsageItem(.grok)])
+        XCTAssertEqual(center.shares, [:])
+        center.apply(isOn: true, items: four)
+        XCTAssertEqual(center.shares, ["claude": .calculating, "codex": .calculating])
+        var seen: [[String: TaskShareState]?] = []
+        center.onChange = { seen.append($0) }
+        gate.signal()
+        wait(for: [canceled], timeout: 5)
+        pump { center.shares?["claude"] != .calculating }
+        let new = TaskShareState.ready([TaskShareRow(name: "새 작업", percent: 100)])
+        XCTAssertEqual(seen, [["claude": new, "codex": new]], "옛 결과가 한 번도 보이지 않는다")
+        XCTAssertEqual(made, 2)
+        pump { first == nil }
+        XCTAssertNil(first, "옛 제목을 든 객체가 남지 않는다")
+    }
+
+    /// 하나만 꺼도 돌던 계산을 멈추고, 남은 AI만으로 곧바로 다시 돈다.
+    func test하나만빼도돌던계산을멈추고남은것만읽는다() {
+        let canceled = expectation(description: "멈춤을 들었다")
+        canceled.assertForOverFulfill = false   // 뒤에서 목록을 또 바꿀 때도 멈춘다
+        let spy = SpyScanner(waits: true) { if $0 { canceled.fulfill() } }
+        let center = TaskShareCenter { spy }
+        center.apply(isOn: true, items: four)
+        spy.started.wait()
+        center.apply(isOn: true, items: [UsageItem(.codex)])
+        spy.gate.signal()
+        wait(for: [canceled], timeout: 5)
+        spy.started.wait()
+        XCTAssertEqual(spy.asked, [[.claude, .codex], [.codex]])
+        XCTAssertEqual(center.shares, ["codex": .calculating], "멈춘 계산의 결과는 쓰지 않는다")
+        // 다시 켠 AI는 옛 값이 아니라 계산 중부터 시작한다.
+        center.apply(isOn: true, items: four)
+        XCTAssertEqual(center.shares, ["claude": .calculating, "codex": .calculating])
+        spy.gate.signal()
+        spy.gate.signal()
+        pump { center.shares?["claude"] == self.done }
+        XCTAssertEqual(spy.asked.last, [.claude, .codex])
     }
 
     /// 도는 중의 새로고침은 겹쳐 돌지 않고 끝난 뒤 한 번만 더 돈다.
@@ -220,6 +285,39 @@ final class TaskShareWindowTests: XCTestCase {
         XCTAssertNil(c.taskPanel)
         XCTAssertNil((c.detailView as? NSHostingView<DetailBoxView>)?.rootView.panel)
         XCTAssertEqual(c.detailWindow.frame.height, BoxMetrics.panelSize(for: model).height)
+    }
+
+    /// 떠 있는 상세를 바꿀 때 크기와 자리가 한 번에 바뀐다. 중간 모습이 있으면 그 순간 튄다.
+    func test떠있는상세가한번에바뀐다() throws {
+        let area = try XCTUnwrap(NSScreen.main).visibleFrame
+        for above in [true, false] {
+            let c = controller()
+            let window = try XCTUnwrap(c.boxView.window)
+            window.setFrameOrigin(CGPoint(x: area.midX, y: above ? area.minY : area.maxY - window.frame.height))
+            c.boxView.pointer = CGPoint(x: BoxGeometry.slotCenterX(1, perRow: 4), y: 10)
+            hover(c)
+            try XCTSkipUnless(c.taskPanel?.tip?.isAtBottom == above, "이 화면에서는 볼 수 없다")
+
+            func edge(_ frame: CGRect) -> CGFloat { above ? frame.minY : frame.maxY }
+            let start = c.detailWindow.frame
+            var seen: [CGRect] = []
+            let tokens = [NSWindow.didResizeNotification, NSWindow.didMoveNotification].map {
+                NotificationCenter.default.addObserver(forName: $0, object: c.detailWindow, queue: nil) { [weak c] _ in
+                    MainActor.assumeIsolated { if let c { seen.append(c.detailWindow.frame) } }
+                }
+            }
+            defer { tokens.forEach(NotificationCenter.default.removeObserver) }
+            func check(_ change: () throws -> Void, line: UInt = #line) rethrows {
+                seen = []
+                try change()
+                XCTAssertFalse(seen.isEmpty, "높이가 달라져야 볼 것이 있다", line: line)
+                XCTAssertEqual(Set(seen.map(\.height)), [c.detailWindow.frame.height], "중간 크기", line: line)
+                XCTAssertEqual(Set(seen.map(edge)), [edge(start)], "박스 쪽 변이 움직였다", line: line)
+            }
+            try check { try move(c, toSlot: 2) }
+            check { c.setTaskShares(["claude": share, "codex": share]) }
+            XCTAssertEqual(c.detailWindow.frame, start)
+        }
     }
 
     /// 화면 읽기 초점이 오면 기다리지 않고 띄우고, 떠나거나 Esc면 닫는다. 끄면 칸도 설명도 없다.
