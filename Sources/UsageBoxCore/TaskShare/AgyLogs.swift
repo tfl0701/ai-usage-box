@@ -81,13 +81,14 @@ struct AgyFolders {
     private struct Asked: Equatable {
         var list: FileStamp?
         var wal: FileStamp?
-        var conversations: Set<String>
+        /// 찾지 못한 대화. 찾은 것은 `known`에서 빠졌다 돌아올 수 있으니 여기 두지 않는다.
+        var missing: Set<String>
         var answer: Answer
     }
 
     /// 대화 아이디마다의 폴더. 한 번 찾은 것은 다시 묻지 않는다.
     private(set) var known: [String: String] = [:]
-    /// 마지막으로 물은 것. 목록이 그대로면 같은 것을 다시 묻지 않는다.
+    /// 마지막으로 물은 것. 목록이 그대로면 찾지 못한 것을 다시 묻지 않는다.
     private var asked: Asked?
 
     /// `conversations`의 폴더를 찾아 `known`에 둔다. 그 밖의 대화는 잊는다.
@@ -99,17 +100,17 @@ struct AgyFolders {
             if attempt > 0 { usleep(50_000) }
             if isCancelled() { return .changing }
             let list = FileStamp(path: database), wal = FileStamp(path: database + "-wal")
-            if let asked, asked.list == list, asked.wal == wal, unknown.isSubset(of: asked.conversations) {
+            if let asked, asked.list == list, asked.wal == wal, unknown.isSubset(of: asked.missing) {
                 return asked.answer
             }
             do {
                 let found = Self.read(unknown.sorted(), from: try SQLiteCopy(path: database))
                 known.merge(found ?? [:]) { $1 }
-                asked = Asked(list: list, wal: wal, conversations: unknown, answer: found == nil ? .unusable : .found)
+                asked = Asked(list: list, wal: wal, missing: unknown.subtracting(known.keys), answer: found == nil ? .unusable : .found)
             } catch SQLiteCopy.Failure.changing {
                 continue
             } catch {
-                asked = Asked(list: list, wal: wal, conversations: unknown, answer: .unusable)
+                asked = Asked(list: list, wal: wal, missing: unknown, answer: .unusable)
             }
             return asked?.answer ?? .unusable
         }

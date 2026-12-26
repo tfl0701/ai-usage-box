@@ -641,6 +641,93 @@ final class TaskShareScannerTests: XCTestCase {
         }
     }
 
+    /// 찾았던 대화가 빠졌다 돌아오면, 목록이 그대로여도 폴더를 다시 찾는다.
+    func test돌아온대화의폴더를다시찾는다() throws {
+        let claude = "claude-opus-5-5-medium"
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agy(cli, "b", agyLine(1, output: 1, model: claude))
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#), ("b", #"["file:///tmp/나"]"#)])
+        // AI를 껐다 켠다.
+        let toggled = TaskShareScanner(home: home.path)
+        func both() -> [Provider: TaskShareState]? {
+            toggled.scan([.gemini, .antigravity], now: now, isCancelled: { false })
+        }
+        let want: [Provider: TaskShareState] = [.gemini: ready(("가", 100)), .antigravity: ready(("나", 100))]
+        XCTAssertEqual(both(), want)
+        XCTAssertEqual(scan(toggled, .gemini), ready(("가", 100)))
+        XCTAssertEqual(both(), want)
+        // 24시간 밖으로 나갔다가 새 줄이 붙는다.
+        let aged = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scan(aged, .gemini), ready(("가", 100)))
+        let later = now.addingTimeInterval(30 * 3600)
+        XCTAssertEqual(scan(aged, .gemini, now: later), .empty)
+        try agy(cli, "a", agyLine(1, output: 1) + agyLine(2, output: 1, hoursAgo: -29))
+        try FileManager.default.setAttributes(
+            [.modificationDate: later], ofItemAtPath: url(cli + "/brain/a/.system_generated/logs/transcript_full.jsonl").path)
+        XCTAssertEqual(scan(aged, .gemini, now: later), ready(("가", 100)))
+    }
+
+    /// 커진 만큼이 모두 `-wal`에만 있어도 새 페이지의 대화를 찾는다. 머리글의 쪽 수가 낡았어도 된다.
+    func testWAL에서커진목록을읽는다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, [("z", "[]")])
+        let small = try Data(contentsOf: list).count
+        let db = open("""
+        PRAGMA wal_autocheckpoint=0; BEGIN;
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+        INSERT INTO conversation_summaries SELECT 'n' || i, hex(randomblob(100)), '[]' FROM n;
+        INSERT INTO conversation_summaries VALUES ('a', '', '["file:///tmp/가"]'); COMMIT;
+        """)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(try Data(contentsOf: list).count, small)
+        XCTAssertEqual(scan(.gemini), ready(("가", 100)))
+        let copy = try SQLiteCopy(path: XCTUnwrap(LogFolder.path(home: home.path, sub: cli + "/conversation_summaries.db")))
+        var pages: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "PRAGMA page_count", -1, &pages, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(pages), SQLITE_ROW)
+        XCTAssertEqual(copy.headerPages, Int(sqlite3_column_int(pages, 0)))
+        sqlite3_finalize(pages)
+    }
+
+    /// `-wal`의 쪽 크기가 본 파일과 다르면 짝이 아니다.
+    func test쪽크기가다른WAL은쓰지않는다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#)])
+        let main = try Data(contentsOf: list)
+        try FileManager.default.removeItem(at: list)
+        let db = open("PRAGMA page_size=1024; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x)")
+        let wal = try Data(contentsOf: url(cli + "/conversation_summaries.db-wal"))
+        sqlite3_close(db)
+        XCTAssertGreaterThan(wal.count, 1024)
+        try main.write(to: list)
+        try wal.write(to: url(cli + "/conversation_summaries.db-wal"))
+        XCTAssertThrowsError(try SQLiteCopy(path: XCTUnwrap(LogFolder.path(home: home.path, sub: cli + "/conversation_summaries.db")))) {
+            XCTAssertEqual($0 as? SQLiteCopy.Failure, .unusable)
+        }
+        XCTAssertEqual(scan(.gemini), .unavailable)
+    }
+
+    /// WAL 방식에서는 쪽 수가 확정 표시에 있고, 본 파일의 머리글은 낡아 있을 수 있다.
+    func test머리글의쪽수가낡아도확정된쪽수로읽는다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, [("a", "[]")])
+        let db = open(#"PRAGMA wal_autocheckpoint=0; UPDATE conversation_summaries SET workspace_uris = '["file:///tmp/가"]'"#)
+        var main = try Data(contentsOf: list)
+        let wal = try Data(contentsOf: url(cli + "/conversation_summaries.db-wal"))
+        sqlite3_close(db)
+        let pages = main.count / 4096
+        XCTAssertGreaterThan(pages, 1)
+        for version in [main[92..<96], Data([9, 9, 9, 9])] {
+            main.replaceSubrange(28..<32, with: [0, 0, 0, 1])
+            main.replaceSubrange(92..<96, with: version)
+            try main.write(to: list)
+            try wal.write(to: url(cli + "/conversation_summaries.db-wal"))
+            XCTAssertEqual(scan(.gemini), ready(("가", 100)))
+            let copy = try SQLiteCopy(path: XCTUnwrap(LogFolder.path(home: home.path, sub: cli + "/conversation_summaries.db")))
+            XCTAssertEqual(copy.headerPages, pages)
+        }
+    }
+
     /// `-wal`이 망가졌거나 잘렸으면 온전한 거래까지만 쓴다. 이 대화의 폴더는 세 거래에서 차례로 바뀐다.
     func test망가진WAL은온전한데까지만쓴다() throws {
         try agy(cli, "a", agyLine(1, output: 1))
