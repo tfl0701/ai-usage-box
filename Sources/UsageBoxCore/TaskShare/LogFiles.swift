@@ -20,13 +20,8 @@ enum LogFolder {
 
     /// `home/sub` 아래의 `.jsonl`을 모두 찾는다. 심볼릭 링크는 어느 자리에 있어도 따라가지 않는다.
     static func list(home: String, sub: String) -> Listing {
-        guard let real = realpath(home, nil) else { return .missing }
-        defer { free(real) }
-        let root = String(cString: real) + "/" + sub
-        let fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-        guard fd >= 0 else { return errno == ENOENT ? .missing : .unreadable }
-        close(fd)
-
+        guard let root = path(home: home, sub: sub) else { return .missing }
+        if let problem = problem(root) { return problem }
         guard let name = strdup(root) else { return .unreadable }
         defer { free(name) }
         var argv: [UnsafeMutablePointer<CChar>?] = [name, nil]
@@ -47,7 +42,82 @@ enum LogFolder {
         return .files(files)
     }
 
+    /// `home/sub` 바로 아래의 폴더마다 정해진 파일 하나씩을 찾는다. 다른 파일은 들여다보지 않는다.
+    static func list(home: String, sub: String, each file: String) -> Listing {
+        guard let root = path(home: home, sub: sub) else { return .missing }
+        if let problem = problem(root) { return problem }
+        guard let folder = opendir(root) else { return .unreadable }
+        defer { closedir(folder) }
+        var files: [LogFile] = []
+        while let entry = readdir(folder) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
+            }
+            guard !name.hasPrefix("."), entry.pointee.d_type == DT_DIR else { continue }
+            let path = "\(root)/\(name)/\(file)"
+            guard let stamp = FileStamp(path: path) else { continue }
+            files.append(LogFile(path: path, parts: [name] + file.split(separator: "/").map(String.init),
+                                 modified: stamp.modified, created: stamp.created))
+        }
+        return .files(files)
+    }
+
+    /// `home`의 진짜 자리에 `sub`를 붙인다. 홈이 없으면 nil.
+    static func path(home: String, sub: String) -> String? {
+        guard let real = realpath(home, nil) else { return nil }
+        defer { free(real) }
+        return String(cString: real) + "/" + sub
+    }
+
+    private static func problem(_ root: String) -> Listing? {
+        let fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return errno == ENOENT ? .missing : .unreadable }
+        close(fd)
+        return nil
+    }
+
     static func seconds(_ t: timespec) -> TimeInterval { Double(t.tv_sec) + Double(t.tv_nsec) / 1e9 }
+}
+
+/// 파일이 바뀌었는지 볼 표.
+struct FileStamp: Equatable {
+    var device: dev_t
+    var inode: ino_t
+    var size: off_t
+    var modified: TimeInterval
+    var created: TimeInterval
+
+    /// 심볼릭 링크를 지나거나 일반 파일이 아니거나 읽을 수 없으면 nil.
+    init?(path: String) {
+        guard let (stamp, fd) = Self.open(path) else { return nil }
+        close(fd)
+        self = stamp
+    }
+
+    private init?(_ fd: Int32) {
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { return nil }
+        device = st.st_dev
+        inode = st.st_ino
+        size = st.st_size
+        modified = LogFolder.seconds(st.st_mtimespec)
+        created = LogFolder.seconds(st.st_birthtimespec)
+    }
+
+    private static func open(_ path: String) -> (FileStamp, Int32)? {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        guard let stamp = FileStamp(fd) else { close(fd); return nil }
+        return (stamp, fd)
+    }
+
+    /// 작은 파일을 통째로 읽는다. 터무니없이 크면 읽지 않는다.
+    static func read(_ path: String, limit: Int = LogReader.maxLine) -> Data? {
+        guard let (stamp, fd) = open(path) else { return nil }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard stamp.size <= off_t(limit) else { return nil }
+        return try? file.read(upToCount: limit) ?? Data()
+    }
 }
 
 /// 파일을 어디까지 읽었나. 내용은 담지 않고, 앞부분이 그대로인지 볼 지문만 둔다.

@@ -5,13 +5,14 @@ public protocol TaskShareScanning: AnyObject {
     func scan(_ providers: Set<Provider>, now: Date, isCancelled: () -> Bool) -> [Provider: TaskShareState]?
 }
 
-/// 이 맥에 남은 클로드와 코덱스의 기록에서 최근 24시간의 작업별 비중을 낸다.
+/// 이 맥에 남은 각 도구의 기록에서 최근 24시간의 작업별 비중을 낸다.
 ///
 /// 기록은 읽기만 하고, 얻은 것은 이 객체의 메모리에만 있다. 버리면 함께 사라진다.
+/// 한 AI의 기록을 읽지 못해도 다른 AI에는 영향이 없다.
 /// 한 번에 한 곳에서만 부른다(TaskShareCenter가 줄을 세운다).
 public final class TaskShareScanner: TaskShareScanning {
     /// 작업별로 나눌 자료가 있는 AI.
-    public static let supported: Set<Provider> = [.claude, .codex]
+    public static let supported: Set<Provider> = [.claude, .codex, .gemini, .antigravity, .grok]
     static let window: TimeInterval = 24 * 60 * 60
 
     private struct Tracked<Log> {
@@ -20,10 +21,36 @@ public final class TaskShareScanner: TaskShareScanning {
         var log: Log
     }
 
+    /// 안티그래비티의 명령줄 도구와 앱. 형식이 같고 한도를 함께 쓴다.
+    private static let agyRoots = [".gemini/antigravity-cli", ".gemini/antigravity"]
+
+    private struct AgyRoot {
+        var logs: [String: Tracked<AgyLog>] = [:]
+        /// 대화마다의 폴더. 한 번 찾은 것은 다시 묻지 않는다.
+        var folders: [String: String] = [:]
+    }
+
+    private struct GrokSession {
+        var usage: FileStamp?
+        var meta: FileStamp?
+        var created: TimeInterval
+        var log = GrokLog()
+    }
+
+    /// 한 기록 폴더를 훑은 결과.
+    private enum Found<Log> {
+        case logs([Log])
+        case missing
+        case unreadable
+        case cancelled
+    }
+
     private let home: String
     private var claude: [String: Tracked<ClaudeLog>] = [:]
     private var codex: [String: Tracked<CodexLog>] = [:]
-    /// 마지막 훑기에서 읽은 바이트(시험과 측정용).
+    private var agy: [String: AgyRoot] = [:]
+    private var grok: [String: GrokSession] = [:]
+    /// 마지막 훑기에서 읽은 기록의 바이트(시험과 측정용).
     private(set) var lastBytesRead = 0
 
     public init(home: String = NSHomeDirectory()) { self.home = home }
@@ -32,26 +59,36 @@ public final class TaskShareScanner: TaskShareScanning {
         _ providers: Set<Provider>, now: Date, isCancelled: () -> Bool
     ) -> [Provider: TaskShareState]? {
         // 읽지 않게 된 AI의 자료는 멈추든 말든 먼저 버린다.
+        let agyProviders = providers.intersection([.gemini, .antigravity])
         if !providers.contains(.claude) { claude = [:] }
         if !providers.contains(.codex) { codex = [:] }
+        if agyProviders.isEmpty { agy = [:] }
+        if !providers.contains(.grok) { grok = [:] }
         let cutoff = now.timeIntervalSince1970 - Self.window
         let reader = LogReader()
-        defer { lastBytesRead = reader.bytesRead }
+        lastBytesRead = 0
+        defer { lastBytesRead += reader.bytesRead }
         var out: [Provider: TaskShareState] = [:]
 
         if providers.contains(.claude), !isCancelled() {
-            out[.claude] = scan(
-                folder: ".claude/projects", tracked: &claude, cutoff: cutoff, reader: reader, isCancelled: isCancelled,
-                pick: Self.withParents, make: { ClaudeLog(parts: $0.parts) },
-                read: { $0.read($1, since: cutoff) }, forget: { $0.forget(before: cutoff) }, tasks: ClaudeLog.tasks
-            )
+            out[.claude] = state(update(
+                &claude, from: LogFolder.list(home: home, sub: ".claude/projects"), cutoff: cutoff,
+                reader: reader, isCancelled: isCancelled, pick: Self.withParents,
+                make: { ClaudeLog(parts: $0.parts) }, read: { $0.read($1, since: cutoff) }, forget: { $0.forget(before: cutoff) }
+            ), tasks: ClaudeLog.tasks)
         }
         if providers.contains(.codex), !isCancelled() {
-            out[.codex] = scan(
-                folder: ".codex/sessions", tracked: &codex, cutoff: cutoff, reader: reader, isCancelled: isCancelled,
-                pick: { recent, _ in recent }, make: { _ in CodexLog() },
-                read: { $0.read($1, since: cutoff) }, forget: { $0.forget(before: cutoff) }, tasks: CodexLog.tasks
-            )
+            out[.codex] = state(update(
+                &codex, from: LogFolder.list(home: home, sub: ".codex/sessions"), cutoff: cutoff,
+                reader: reader, isCancelled: isCancelled,
+                make: { _ in CodexLog() }, read: { $0.read($1, since: cutoff) }, forget: { $0.forget(before: cutoff) }
+            ), tasks: CodexLog.tasks)
+        }
+        if !agyProviders.isEmpty, !isCancelled() {
+            out.merge(scanAgy(agyProviders, cutoff: cutoff, reader: reader, isCancelled: isCancelled)) { $1 }
+        }
+        if providers.contains(.grok), !isCancelled() {
+            out[.grok] = scanGrok(cutoff: cutoff, isCancelled: isCancelled)
         }
         return isCancelled() ? nil : out
     }
@@ -63,16 +100,26 @@ public final class TaskShareScanner: TaskShareScanning {
         return recent + all.filter { parents.contains($0.parts.joined(separator: "/")) && !have.contains($0.path) }
     }
 
-    private func scan<Log>(
-        folder: String, tracked: inout [String: Tracked<Log>], cutoff: TimeInterval,
+    private func state<Log>(_ found: Found<Log>, tasks: ([Log]) -> [TaskAmount]) -> TaskShareState {
+        switch found {
+        case .logs(let logs): return TaskShareRanking.state(for: tasks(logs))
+        case .missing: return .empty
+        case .unreadable: return .unavailable
+        case .cancelled: return .calculating
+        }
+    }
+
+    /// 최근에 바뀐 파일의 늘어난 줄을 읽어 `tracked`에 쌓고, 파일을 만든 차례로 준다.
+    private func update<Log>(
+        _ tracked: inout [String: Tracked<Log>], from listing: LogFolder.Listing, cutoff: TimeInterval,
         reader: LogReader, isCancelled: () -> Bool,
-        pick: (_ recent: [LogFile], _ all: [LogFile]) -> [LogFile], make: (LogFile) -> Log,
-        read: (inout Log, JSONLine) -> Void, forget: (inout Log) -> Void, tasks: ([Log]) -> [TaskAmount]
-    ) -> TaskShareState {
+        pick: (_ recent: [LogFile], _ all: [LogFile]) -> [LogFile] = { recent, _ in recent }, make: (LogFile) -> Log,
+        read: (inout Log, JSONLine) -> Void, forget: (inout Log) -> Void
+    ) -> Found<Log> {
         let all: [LogFile]
-        switch LogFolder.list(home: home, sub: folder) {
-        case .missing: tracked = [:]; return .empty
-        case .unreadable: tracked = [:]; return .unavailable
+        switch listing {
+        case .missing: tracked = [:]; return .missing
+        case .unreadable: tracked = [:]; return .unreadable
         case .files(let found): all = found
         }
         // 24시간 동안 바뀌지 않은 파일에는 최근 기록이 없다.
@@ -81,7 +128,7 @@ public final class TaskShareScanner: TaskShareScanning {
         tracked = tracked.filter { paths.contains($0.key) }
 
         for file in files {
-            if isCancelled() { return .calculating }
+            if isCancelled() { return .cancelled }
             var item = tracked.removeValue(forKey: file.path) ?? Tracked(created: file.created, log: make(file))
             forget(&item.log)
             // 줄을 읽으며 생긴 임시 객체가 파일이 끝날 때까지 쌓이지 않게 한다.
@@ -94,7 +141,94 @@ public final class TaskShareScanner: TaskShareScanning {
             item.created = file.created
             tracked[file.path] = item
         }
-        let ordered = tracked.sorted { ($0.value.created, $0.key) < ($1.value.created, $1.key) }
-        return TaskShareRanking.state(for: tasks(ordered.map(\.value.log)))
+        return .logs(tracked.sorted { ($0.value.created, $0.key) < ($1.value.created, $1.key) }.map(\.value.log))
+    }
+
+    // MARK: - 제미나이와 안티그래비티
+
+    /// 둘은 같은 기록을 쓴다. 한도가 갈리는 대로, 제미나이 모델이 쓴 것과 그 밖의 모델이 쓴 것으로 나눈다.
+    private func scanAgy(
+        _ providers: Set<Provider>, cutoff: TimeInterval, reader: LogReader, isCancelled: () -> Bool
+    ) -> [Provider: TaskShareState] {
+        var logs: [(log: AgyLog, folder: String?)] = []
+        /// 읽지 못한 폴더가 있는 AI. 일부만으로 낸 비중은 틀린 값이라 보이지 않는다.
+        var broken: Set<Provider> = []
+        for sub in Self.agyRoots {
+            var root = agy.removeValue(forKey: sub) ?? AgyRoot()
+            defer { agy[sub] = root }
+            let found = update(
+                &root.logs,
+                from: LogFolder.list(home: home, sub: sub + "/brain", each: ".system_generated/logs/transcript_full.jsonl"),
+                cutoff: cutoff, reader: reader, isCancelled: isCancelled,
+                make: { AgyLog(parts: $0.parts) }, read: { $0.read($1, since: cutoff) }, forget: { $0.forget(before: cutoff) }
+            )
+            switch found {
+            case .missing: root.folders = [:]
+            case .unreadable: root.folders = [:]; broken = providers
+            case .cancelled: return [:]
+            case .logs(let read):
+                let used = read.filter { !$0.uses.isEmpty }
+                let ids = Set(used.map(\.conversation))
+                root.folders = root.folders.filter { ids.contains($0.key) }
+                let unknown = ids.filter { root.folders[$0] == nil }.sorted()
+                if !unknown.isEmpty {
+                    if let path = LogFolder.path(home: home, sub: sub + "/conversation_summaries.db"),
+                       let folders = AgyFolders.find(unknown, database: path) {
+                        root.folders.merge(folders) { $1 }
+                    } else {
+                        broken.formUnion(used.flatMap { $0.uses.values.map(\.provider) })
+                    }
+                }
+                logs += used.map { ($0, root.folders[$0.conversation]) }
+            }
+        }
+        return Dictionary(uniqueKeysWithValues: providers.map {
+            ($0, broken.contains($0) ? .unavailable : TaskShareRanking.state(for: AgyLog.tasks(logs, of: $0)))
+        })
+    }
+
+    // MARK: - 그록
+
+    private func scanGrok(cutoff: TimeInterval, isCancelled: () -> Bool) -> TaskShareState {
+        let all: [LogFile]
+        switch LogFolder.list(home: home, sub: ".grok/agent-host/sessions", each: "usage.json") {
+        case .missing: grok = [:]; return .empty
+        case .unreadable: grok = [:]; return .unavailable
+        case .files(let found): all = found
+        }
+        let files = all.filter { $0.modified > cutoff }
+        let paths = Set(files.map(\.path))
+        grok = grok.filter { paths.contains($0.key) }
+
+        var failed = false
+        for file in files {
+            if isCancelled() { return .calculating }
+            var session = grok[file.path] ?? GrokSession(created: file.created)
+            session.created = file.created
+            session.log.turns.removeAll { $0.time <= cutoff }
+            // 통째로 다시 써지는 파일이라 바뀌었으면 처음부터 읽는다. 읽지 못했으면 앞의 값을 두고 다음에 다시 읽는다.
+            let usage = FileStamp(path: file.path)
+            if usage == nil || usage != session.usage {
+                if let data = readSmall(file.path), session.log.readUsage(data, since: cutoff) { session.usage = usage }
+                else if session.usage == nil { failed = true }
+            }
+            let metaPath = String(file.path.dropLast("usage.json".count)) + "meta.json"
+            let meta = FileStamp(path: metaPath)
+            if !session.log.turns.isEmpty, let meta, meta != session.meta, let data = readSmall(metaPath) {
+                session.log.readMeta(data)
+                session.meta = meta
+            }
+            grok[file.path] = session
+        }
+        let ordered = grok.sorted { ($0.value.created, $0.key) < ($1.value.created, $1.key) }
+        let state = TaskShareRanking.state(for: GrokLog.tasks(ordered.map { ($0.key, $0.value.log) }))
+        // 최근 기록이 있는데 하나도 읽지 못했으면 «기록 없음»이 아니다.
+        return failed && state == .empty ? .unavailable : state
+    }
+
+    private func readSmall(_ path: String) -> Data? {
+        let data = FileStamp.read(path)
+        lastBytesRead += data?.count ?? 0
+        return data
     }
 }

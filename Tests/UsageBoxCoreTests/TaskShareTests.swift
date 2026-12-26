@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import UsageBoxCore
 
@@ -98,7 +99,10 @@ final class TaskShareRankingTests: XCTestCase {
         )
         XCTAssertEqual(text, "클로드 사용량 중 작업별 비중. 최근 24시간 · 이 맥의 기록으로 추정. 블로그 글 초안 100%. "
             + "클로드 주간 한도 86% 사용, 초기화 시각 미확인. 그록 주간 한도 값 없음. 로그인 필요 · 기록 없음")
-        XCTAssertEqual(TaskShareText.title(for: UsageItem(.codex)), "코덱스 사용량 중 폴더별 비중")
+        XCTAssertEqual(Provider.displayOrder.map { TaskShareText.title(for: UsageItem($0)) }, [
+            "제미나이 사용량 중 폴더별 비중", "클로드 사용량 중 작업별 비중", "코덱스 사용량 중 폴더별 비중",
+            "그록 사용량 중 작업별 비중", "안티그래비티 사용량 중 폴더별 비중",
+        ])
     }
 }
 
@@ -378,6 +382,242 @@ final class TaskShareScannerTests: XCTestCase {
         try write(".codex/sessions/a.jsonl", codex("/tmp/가", [(5000, 40, 3), (5010, 10, 2), (30, 30, 1)]))
         try write(".codex/sessions/b.jsonl", codex("/tmp/나", [(20, nil, 3)]))
         XCTAssertEqual(scan(.codex), ready(("가", 80), ("나", 20)))
+    }
+
+    // MARK: - 제미나이와 안티그래비티
+
+    private let cli = ".gemini/antigravity-cli", app = ".gemini/antigravity"
+
+    private func agyLine(
+        _ step: Int, output: Int, input: Int = 0, cached: Int = 0, hoursAgo: Double = 1, model: String? = "gemini-4-neon-high"
+    ) -> String {
+        var line: [String: Any] = [
+            "step_index": step, "type": "PLANNER_RESPONSE", "created_at": stamp(hoursAgo), "content": "본문 \"output_tokens\":99",
+            "input_tokens": input, "output_tokens": output, "cache_read_tokens": cached,
+        ]
+        line["model"] = model
+        return json(line)
+    }
+
+    private func agy(_ root: String, _ id: String, _ text: String) throws {
+        try write("\(root)/brain/\(id)/.system_generated/logs/transcript_full.jsonl", text)
+    }
+
+    /// 진짜 목록처럼 WAL 방식의 SQLite 파일을 만든다.
+    private func agyList(_ root: String, _ rows: [(id: String, uris: String)], table: String = "conversation_summaries") throws {
+        try FileManager.default.createDirectory(at: url(root), withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        let path = url(root + "/conversation_summaries.db").path
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        var sql = "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS \(table) (conversation_id text PRIMARY KEY, preview text, workspace_uris text);"
+        for row in rows { sql += "INSERT OR REPLACE INTO \(table) VALUES ('\(row.id)', '미리보기', '\(row.uris)');" }
+        sql += "PRAGMA wal_checkpoint(TRUNCATE);"
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        for tail in ["-wal", "-shm"] { try? FileManager.default.removeItem(atPath: path + tail) }
+    }
+
+    func test제미나이는폴더별로합치고도구와앱을함께센다() throws {
+        try agy(cli, "a", agyLine(1, output: 30))
+        try agy(cli, "b", agyLine(1, output: 20) + agyLine(2, output: 900, hoursAgo: 25))
+        try agy(cli, "c", agyLine(1, output: 40))
+        try agy(app, "d", agyLine(1, output: 10))
+        try agyList(cli, [
+            ("a", #"["file:///tmp/%EC%97%AC%ED%96%89%20%EC%A7%80%EB%8F%84","file:///tmp/가"]"#),
+            ("b", #"["file:///tmp/가계부"]"#), ("c", #"["file:///tmp/여행%20지도"]"#),
+        ])
+        try agyList(app, [("d", #"["file:///tmp/가계부"]"#)])
+        XCTAssertEqual(scan(.gemini), ready(("여행 지도", 70), ("가계부", 30)))
+    }
+
+    /// 입력 1, 캐시 읽기 0.05, 출력 5. 모델마다 입력 가격이 다르다.
+    func test제미나이의종류와모델마다무게가다르다() throws {
+        try agy(cli, "a", agyLine(1, output: 10, input: 40, cached: 200))                                        // 3 × 100
+        try agy(cli, "b", agyLine(1, output: 0, input: 200, model: "gemini-4-hydrogen-tiered-high"))              // 1.5 × 200
+        try agy(cli, "c", agyLine(1, output: 0, input: 100, model: "gemini-4-carbon-medium"))                     // 4 × 100
+        try agyList(cli, ["a", "b", "c"].map { ($0, #"["file:///tmp/\#($0)"]"#) })
+        XCTAssertEqual(scan(.gemini), ready(("c", 40), ("a", 30), ("b", 30)))
+    }
+
+    /// 한 대화에서 모델을 바꿔 쓰면 한도가 갈리는 대로 나눈다. 모델이 없는 줄은 바로 앞을 따른다.
+    func test안티그래비티의다른모델은따로센다() throws {
+        try agy(cli, "a", agyLine(1, output: 60) + agyLine(2, output: 10, model: "claude-opus-5-5-medium")
+                + agyLine(3, output: 10, model: nil) + agyLine(4, output: 20))
+        try agy(cli, "b", agyLine(1, output: 20, model: nil))
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#), ("b", #"["file:///tmp/나"]"#)])
+        let both = TaskShareScanner(home: home.path).scan([.gemini, .antigravity], now: now, isCancelled: { false })
+        XCTAssertEqual(both, [.gemini: ready(("가", 80), ("나", 20)), .antigravity: ready(("가", 100))])
+        XCTAssertEqual(scan(.antigravity), ready(("가", 100)))
+    }
+
+    /// 목록을 읽어도 옆에 새 파일이 생기지 않고, 목록이 그대로다.
+    func test대화목록에흔적을남기지않는다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#)])
+        let folder = url(cli).path, list = url(cli + "/conversation_summaries.db")
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder).sorted()
+        XCTAssertEqual(names, ["brain", "conversation_summaries.db"])
+        let before = try Data(contentsOf: list), stamp = FileStamp(path: LogFolder.path(home: home.path, sub: cli + "/conversation_summaries.db")!)
+        XCTAssertNotNil(stamp)
+        XCTAssertEqual(scan(.gemini), ready(("가", 100)))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), names)
+        XCTAssertEqual(try Data(contentsOf: list), before)
+        XCTAssertEqual(FileStamp(path: LogFolder.path(home: home.path, sub: cli + "/conversation_summaries.db")!), stamp)
+    }
+
+    /// 도구가 쓰기 잠금을 쥔 채여도 기다리거나 실패하지 않는다.
+    func test도구가쓰는중이어도읽는다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#)])
+        var db: OpaquePointer?
+        sqlite3_open(url(cli + "/conversation_summaries.db").path, &db)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "BEGIN IMMEDIATE; INSERT INTO conversation_summaries VALUES ('z','','[]')", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(scan(.gemini), ready(("가", 100)))
+        XCTAssertEqual(sqlite3_exec(db, "COMMIT", nil, nil, nil), SQLITE_OK)
+    }
+
+    func test대화목록이없거나바뀌었으면자료없음이다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 5) + title("a", ai: "가"))
+        func both() -> [Provider: TaskShareState]? {
+            TaskShareScanner(home: home.path).scan([.gemini, .antigravity, .claude], now: now, isCancelled: { false })
+        }
+        // 다른 모델이 쓴 것은 없으니 안티그래비티는 기록 없음이고, 클로드는 그대로 나온다.
+        let broken: [Provider: TaskShareState] = [.gemini: .unavailable, .antigravity: .empty, .claude: ready(("가", 100))]
+        XCTAssertEqual(both(), broken, "목록이 없다")
+        try agyList(cli, [("a", "[]")], table: "other")
+        XCTAssertEqual(both(), broken, "표가 다르다")
+        let list = url(cli + "/conversation_summaries.db")
+        try Data("깨진 파일".utf8).write(to: list)
+        XCTAssertEqual(both(), broken, "SQLite가 아니다")
+        try FileManager.default.removeItem(at: list)
+        try agyList("밖", [("a", #"["file:///tmp/가"]"#)])
+        try FileManager.default.createSymbolicLink(at: list, withDestinationURL: url("밖/conversation_summaries.db"))
+        XCTAssertEqual(both(), broken, "링크는 따라가지 않는다")
+    }
+
+    func test폴더없이연대화는한데모은다() throws {
+        for (id, output) in [("a", 60), ("b", 30), ("c", 10)] { try agy(cli, id, agyLine(1, output: output)) }
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#), ("b", ""), ("c", "[]")])
+        XCTAssertEqual(scan(.gemini), ready(("가", 60), ("폴더 이름 없음", 40)))
+    }
+
+    /// 목록에 아직 없는 대화는 이름 없이 세고, 올라오면 이름을 붙인다.
+    func test목록에늦게올라온대화() throws {
+        try agy(cli, "a", agyLine(1, output: 80))
+        try agy(cli, "b", agyLine(1, output: 20))
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#)])
+        let scanner = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scan(scanner, .gemini), ready(("가", 80), ("폴더 이름 없음", 20)))
+        try agyList(cli, [("b", #"["file:///tmp/나"]"#)])
+        XCTAssertEqual(scan(scanner, .gemini), ready(("가", 80), ("나", 20)))
+        XCTAssertEqual(scanner.lastBytesRead, 0)
+        // 모두 찾았으면 목록을 다시 열지 않는다.
+        try FileManager.default.removeItem(at: url(cli + "/conversation_summaries.db"))
+        XCTAssertEqual(scan(scanner, .gemini), ready(("가", 80), ("나", 20)))
+    }
+
+    // MARK: - 그록
+
+    private func grokUsage(_ turns: [(id: String, hoursAgo: Double, input: Int, cached: Int, output: Int)]) -> String {
+        json(["sessionId": "s", "session": ["totalTokens": 999_999], "turns": turns.map {
+            ["turnId": $0.id, "endedAt": stamp($0.hoursAgo).replacingOccurrences(of: "Z", with: "+00:00"),
+             "inputTokens": $0.input, "cachedReadTokens": $0.cached, "outputTokens": $0.output,
+             "reasoningTokens": $0.output / 2, "totalTokens": $0.input + $0.output, "primaryModelId": "grok-4.7"]
+        }])
+    }
+
+    private func grok(_ id: String, _ usage: String, title: String?, folder: String? = nil, created: Double = 1) throws {
+        try write(".grok/agent-host/sessions/\(id)/usage.json", usage, created: created)
+        var meta: [String: Any] = ["sessionId": id]
+        meta["title"] = title
+        meta["workspacePaths"] = folder.map { [$0] }
+        try write(".grok/agent-host/sessions/\(id)/meta.json", json(meta))
+    }
+
+    /// 입력에서 캐시를 빼고 0.25로, 출력은 3으로 센다. 끝난 때가 24시간 안인 차례만 센다.
+    func test그록은제목별로센다() throws {
+        // 100 + 0.25 × 400 + 3 × 100 = 500
+        try grok("a", grokUsage([("1", 30, 90_000, 0, 90_000), ("2", 2, 500, 400, 100)]), title: "그림 고치기")
+        try grok("b", grokUsage([("3", 2, 200, 0, 100)]), title: "")
+        XCTAssertEqual(scan(.grok), ready(("그림 고치기", 50), ("제목 없는 작업", 50)))
+        try grok("b", grokUsage([("3", 2, 200, 0, 100)]), title: nil, folder: "/tmp/가계부")
+        XCTAssertEqual(scan(.grok).rows.map(\.name).sorted(), ["그림 고치기", "폴더 · 가계부"])
+    }
+
+    func test그록의같은차례는한번만센다() throws {
+        try grok("z", grokUsage([("1", 2, 80, 0, 0)]), title: "앞", created: 5)
+        try grok("a", grokUsage([("1", 2, 80, 0, 0), ("2", 1, 20, 0, 0)]), title: "이어 연 것")
+        XCTAssertEqual(scan(.grok), ready(("앞", 80), ("이어 연 것", 20)))
+    }
+
+    /// 다시 써진 파일은 통째로 다시 읽고, 그대로면 읽지 않는다. 쓰다 만 것이면 앞의 값을 둔다.
+    func test그록의파일은바뀔때만다시읽는다() throws {
+        try grok("a", grokUsage([("1", 2, 80, 0, 0)]), title: "가")
+        try grok("b", grokUsage([("2", 2, 20, 0, 0)]), title: "나")
+        let scanner = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scan(scanner, .grok), ready(("가", 80), ("나", 20)))
+        XCTAssertEqual(scan(scanner, .grok), ready(("가", 80), ("나", 20)))
+        XCTAssertEqual(scanner.lastBytesRead, 0)
+        let next = grokUsage([("2", 2, 20, 0, 0), ("3", 1, 60, 0, 0)])
+        try write(".grok/agent-host/sessions/b/usage.json", String(next.prefix(60)))
+        XCTAssertEqual(scan(scanner, .grok), ready(("가", 80), ("나", 20)))
+        try write(".grok/agent-host/sessions/b/usage.json", next)
+        XCTAssertEqual(scan(scanner, .grok).rows.map(\.percent), [50, 50])
+        XCTAssertEqual(scan(scanner, .grok, now: now.addingTimeInterval(22.5 * 3600)), ready(("나", 100)), "파일이 그대로여도 시간이 지나면 빠진다")
+    }
+
+    func test그록의모양이바뀌었거나기록이없을때() throws {
+        XCTAssertEqual(scan(.grok), .empty)
+        try grok("a", grokUsage([("1", 43, 80, 0, 0)]), title: "가")
+        XCTAssertEqual(scan(.grok), .empty)
+        try grok("a", json(["turns": [["다른 칸": 1]]]), title: "가")
+        XCTAssertEqual(scan(.grok), .unavailable)
+        try grok("b", grokUsage([("1", 1, 80, 0, 0)]), title: "나")
+        XCTAssertEqual(scan(.grok), ready(("나", 100)), "읽지 못한 것 하나만 뺀다")
+        let huge = grokUsage([("1", 1, 80, 0, 0)]).replacingOccurrences(of: ":80", with: ":1e300")
+        try grok("c", huge, title: "큰 수")
+        XCTAssertEqual(scan(.grok), ready(("나", 100)))
+        let outside = url("밖의 기록")
+        try FileManager.default.moveItem(at: url(".grok/agent-host/sessions/b"), to: outside)
+        try FileManager.default.createSymbolicLink(at: url(".grok/agent-host/sessions/b"), withDestinationURL: outside)
+        XCTAssertNotEqual(scan(.grok), ready(("나", 100)), "링크는 따라가지 않는다")
+    }
+
+    func test그록의파일이링크면읽지않는다() throws {
+        try grok("a", grokUsage([("1", 1, 80, 0, 0)]), title: "가")
+        XCTAssertEqual(scan(.grok), ready(("가", 100)))
+        let file = url(".grok/agent-host/sessions/a/usage.json"), outside = url("밖.json")
+        try FileManager.default.moveItem(at: file, to: outside)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: outside)
+        XCTAssertEqual(scan(.grok), .empty)
+    }
+
+    /// 한 AI의 기록을 읽지 못해도 나머지의 비중은 나온다.
+    func test한AI가막혀도나머지는나온다() throws {
+        try XCTSkipIf(getuid() == 0, "관리자는 모두 읽을 수 있다")
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 5) + title("a", ai: "가"))
+        try grok("a", grokUsage([("1", 1, 80, 0, 0)]), title: "나")
+        try write(".codex/sessions/a.jsonl", codex("/tmp/다", [(20, 20, 1)]))
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, [("a", #"["file:///tmp/라"]"#)])
+        let all = TaskShareScanner.supported
+        func state() -> [Provider: TaskShareState]? { TaskShareScanner(home: home.path).scan(all, now: now, isCancelled: { false }) }
+        var want: [Provider: TaskShareState] = [
+            .claude: ready(("가", 100)), .grok: ready(("나", 100)), .codex: ready(("다", 100)),
+            .gemini: ready(("라", 100)), .antigravity: .empty,
+        ]
+        XCTAssertEqual(state(), want)
+        for (folder, blocked) in [(".claude/projects", [Provider.claude]), (".codex/sessions", [.codex]),
+                                  (".grok/agent-host/sessions", [.grok]), (cli + "/brain", [.gemini, .antigravity])] {
+            chmod(url(folder).path, 0)
+            let old = want
+            for provider in blocked { want[provider] = .unavailable }
+            XCTAssertEqual(state(), want, folder)
+            chmod(url(folder).path, 0o755)
+            want = old
+        }
     }
 
     // MARK: - 읽는 방식

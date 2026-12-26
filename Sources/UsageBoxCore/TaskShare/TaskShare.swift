@@ -60,13 +60,13 @@ public enum TaskShareText {
     public static let menuTitle = "마우스를 올리면 작업별 비중 보기"
     public static let basis = "최근 24시간 · 이 맥의 기록으로 추정"
 
-    /// 코덱스는 제목이 없어 폴더별로 합친다.
+    /// 코덱스와 안티그래비티의 기록에는 제목이 없어 폴더별로 합친다.
     public static func title(for item: UsageItem) -> String {
         "\(item.shortName)\(titleTail(for: item))"
     }
 
     public static func titleTail(for item: UsageItem) -> String {
-        " 사용량 중 \(item.builtin == .codex ? "폴더" : "작업")별 비중"
+        " 사용량 중 \([.codex, .gemini, .antigravity].contains(item.builtin) ? "폴더" : "작업")별 비중"
     }
 
     /// 화면 읽기용 전체 설명: 작업별 비중 다음에 AI마다의 한도.

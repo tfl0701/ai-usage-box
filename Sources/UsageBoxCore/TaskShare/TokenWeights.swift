@@ -9,6 +9,9 @@ struct TokenCounts: Equatable {
     var cacheRead = 0.0
     var output = 0.0
 
+    /// 토큰 수일 수 없는 값은 0으로 본다. 유한하지 않은 값은 비율을 낼 때 앱을 멈추게 한다.
+    static func sane(_ count: Double) -> Double { count > 0 && count <= 1e15 ? count : 0 }
+
     /// 칸마다 줄지 않은 만큼만 남긴 차이.
     func grown(since old: TokenCounts) -> TokenCounts {
         TokenCounts(
@@ -28,14 +31,27 @@ struct TokenCounts: Equatable {
 struct TokenWeights: Equatable {
     var scale: Double
     var cacheRead: Double
+    var output = 5.0
 
     func amount(_ t: TokenCounts) -> Double {
         let shortWrite = max(0, t.cacheWrite - t.longCacheWrite)
         return scale * (t.input + 1.25 * shortWrite + 2 * min(t.longCacheWrite, t.cacheWrite)
-                        + cacheRead * t.cacheRead + 5 * t.output)
+                        + cacheRead * t.cacheRead + output * t.output)
     }
 
     static let codex = TokenWeights(scale: 1, cacheRead: 0.1)
+
+    /// 그록 4.7과 4.6: 입력 2, 캐시 읽기 0.5, 출력 6달러. 한 차례에 요청이 여럿 묶여 있어
+    /// 프롬프트가 20만 토큰을 넘는 요청의 두 배 가격은 가릴 수 없다.
+    /// https://docs.grok.com/docs/models (2026-12-26 확인)
+    static let grok = TokenWeights(scale: 2, cacheRead: 0.25, output: 3)
+
+    /// 제미나이 4: 모델마다 입력 가격만 다르고 비율은 같다. 다른 모델은 네온으로 본다.
+    /// https://ai.google.dev/gemini-api/docs/pricing (2026-12-26 확인)
+    static func gemini(model: String) -> TokenWeights {
+        let input = model.hasPrefix("gemini-4-carbon") ? 4 : model.hasPrefix("gemini-4-hydrogen") ? 1.5 : 3
+        return TokenWeights(scale: input, cacheRead: 0.05)
+    }
 
     /// 입력 100만 토큰의 가격(달러)과 캐시 읽기의 배수. 앞에서부터 처음 맞는 것을 쓴다.
     /// https://platform.claude.com/docs/en/about-claude/pricing (2026-12-26 확인)

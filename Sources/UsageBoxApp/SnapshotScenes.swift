@@ -201,47 +201,52 @@ enum TaskShareScenes {
             ItemRow(item: UsageItem(.codex), weekly: reading(.weekly, 29, 12, 27, 8, 51),
                     fiveHour: reading(.fiveHour, 98, 12, 25, 17, 8), lastSuccessAt: last),
             ItemRow(item: UsageItem(.grok), weekly: reading(.weekly, 45, 12, 31, 1, 32), issue: .needsLogin, lastSuccessAt: last),
+            ItemRow(item: own, weekly: reading(.weekly, 18, 12, 30, 9, 0), lastSuccessAt: last),
         ]
     }
+
+    /// 직접 추가한 AI. 작업별 자료가 없다.
+    private static let own = UsageItem(id: "own", name: "나래", letter: "나")
 
     static func scene(_ name: String) -> SnapshotScene? {
         func ready(_ names: [String], _ percents: [Int]) -> TaskShareState {
             .ready(zip(names, percents).map { TaskShareRow(name: $0, percent: $1) })
         }
         /// `slots`는 박스에 켠 칸(앞의 `rows()` 차례).
-        func make(_ slots: [Int], _ provider: Provider, _ state: TaskShareState, transparency: Int, brightness: Int,
+        func make(_ slots: [Int], _ item: UsageItem, _ state: TaskShareState, transparency: Int, brightness: Int,
                   leadOnly: Bool = false, above: Bool = false) -> SnapshotScene {
             SnapshotScene(
                 model: BoxModel(rows: slots.map { rows()[$0] }), showsDetail: true,
                 background: BackgroundSettings(transparency: transparency, brightness: brightness),
                 backdrop: brightness <= 50 ? .black : .page,
-                taskPanel: TaskPanel(item: UsageItem(provider), state: state, leadOnly: leadOnly),
+                taskPanel: TaskPanel(item: item, state: state, leadOnly: leadOnly),
                 detailAbove: above
             )
         }
         let tasks = ["여행 앱 로그인 고치기", "블로그 글 초안", "사진에 날짜 넣기"]
         let four = ready(tasks + ["기타 4개"], [68, 21, 8, 3])
+        let claude = UsageItem(.claude)
         switch name {
-        case "task-share": return make([0, 1, 2, 3], .claude, four, transparency: 80, brightness: 85)
-        case "task-one": return make([1], .claude, ready(tasks, [100]), transparency: 80, brightness: 95)
-        case "task-even": return make([1, 2], .claude, ready(tasks, [34, 33, 33]), transparency: 0, brightness: 20)
-        case "task-focus": return make([1, 2], .claude, ready(tasks, [99, 1]), transparency: 95, brightness: 95)
+        case "task-share": return make([0, 1, 2, 3], claude, four, transparency: 80, brightness: 85)
+        case "task-one": return make([1], claude, ready(tasks, [100]), transparency: 80, brightness: 95)
+        case "task-even": return make([1, 2], claude, ready(tasks, [34, 33, 33]), transparency: 0, brightness: 20)
+        case "task-focus": return make([1, 2], claude, ready(tasks, [99, 1]), transparency: 95, brightness: 95)
         case "task-many":
-            return make([0, 1, 2], .claude, ready(tasks + ["기타 39개"], [26, 18, 12, 44]), transparency: 80, brightness: 20)
+            return make([0, 1, 2], claude, ready(tasks + ["기타 39개"], [26, 18, 12, 44]), transparency: 80, brightness: 20)
         case "task-long":
             let long = "여행 앱 로그인 오류 고치기 — 이메일로 로그인한 뒤 지도를 열면 여행 일정이 사라지는 문제"
-            return make([1, 2], .claude, ready([long, tasks[1]], [58, 42]), transparency: 0, brightness: 20)
+            return make([1, 2], claude, ready([long, tasks[1]], [58, 42]), transparency: 0, brightness: 20)
         case "task-untitled":
-            return make([1], .claude, ready(["폴더 · 여름 여행", tasks[1]], [78, 22]), transparency: 95, brightness: 95)
+            return make([1], claude, ready(["폴더 · 여름 여행", tasks[1]], [78, 22]), transparency: 95, brightness: 95)
         case "task-folders":
-            return make([1, 2], .codex, ready(["여행 지도", "가계부", "작은 도서관", "기타 4개"], [68, 21, 8, 3]),
+            return make([1, 2], UsageItem(.codex), ready(["여행 지도", "가계부", "작은 도서관", "기타 4개"], [68, 21, 8, 3]),
                         transparency: 80, brightness: 20)
-        case "task-empty": return make([0, 1, 2, 3], .claude, .empty, transparency: 95, brightness: 95)
-        case "task-none": return make([0, 1, 2, 3], .gemini, .unavailable, transparency: 80, brightness: 20)
-        case "task-loading": return make([1, 2], .claude, .calculating, transparency: 0, brightness: 95)
+        case "task-empty": return make([0, 1, 2, 3], claude, .empty, transparency: 95, brightness: 95)
+        case "task-none": return make([0, 1, 2, 4], own, .unavailable, transparency: 80, brightness: 20)
+        case "task-loading": return make([1, 2], claude, .calculating, transparency: 0, brightness: 95)
         case "task-above":
-            return make([0, 1, 2], .claude, ready(tasks, [34, 33, 33]), transparency: 95, brightness: 20, above: true)
-        case "task-lead-only": return make([0, 1, 2, 3], .claude, four, transparency: 80, brightness: 85, leadOnly: true)
+            return make([0, 1, 2], claude, ready(tasks, [34, 33, 33]), transparency: 95, brightness: 20, above: true)
+        case "task-lead-only": return make([0, 1, 2, 3], claude, four, transparency: 80, brightness: 85, leadOnly: true)
         default: return nil
         }
     }

@@ -50,7 +50,13 @@ private func pump(until done: () -> Bool) {
 final class TaskShareCenterTests: XCTestCase {
 
     private let four = [Provider.gemini, .claude, .codex, .grok].map { UsageItem($0) }
+    /// 직접 추가한 AI. 작업별 자료가 없다.
+    private let own = UsageItem(id: "own", name: "나래", letter: "나")
     private let done = TaskShareState.ready([TaskShareRow(name: "지어낸 작업", percent: 100)])
+
+    private func every(_ state: TaskShareState) -> [String: TaskShareState] {
+        Dictionary(uniqueKeysWithValues: four.map { ($0.id, state) })
+    }
 
     /// 꺼져 있으면 훑는 객체를 만들지도 않는다. 그래서 기록 파일을 열 길이 없다.
     func test꺼져있으면읽지않는다() {
@@ -69,20 +75,20 @@ final class TaskShareCenterTests: XCTestCase {
         var seen: [[String: TaskShareState]?] = []
         center.onChange = { seen.append($0) }
         center.apply(isOn: true, items: four)
-        XCTAssertEqual(center.shares, ["claude": .calculating, "codex": .calculating])
+        XCTAssertEqual(center.shares, every(.calculating))
         pump { seen.count == 2 }
-        XCTAssertEqual(center.shares, ["claude": done, "codex": done])
-        XCTAssertEqual(spy.asked, [[.claude, .codex]])
+        XCTAssertEqual(center.shares, every(done))
+        XCTAssertEqual(spy.asked, [Set(Provider.defaultEnabled)])
     }
 
     /// 박스에서 끈 AI의 기록은 읽지 않는다.
     func test보이는AI의기록만읽는다() {
         let spy = SpyScanner()
         let center = TaskShareCenter { spy }
-        center.apply(isOn: true, items: [UsageItem(.codex), UsageItem(.grok)])
+        center.apply(isOn: true, items: [UsageItem(.codex), own])
         pump { center.shares?["codex"] == self.done }
         XCTAssertEqual(spy.asked, [[.codex]])
-        center.apply(isOn: true, items: [UsageItem(.grok)])
+        center.apply(isOn: true, items: [own])
         center.refresh()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(spy.asked.count, 1)
@@ -102,7 +108,7 @@ final class TaskShareCenterTests: XCTestCase {
         XCTAssertNil(center.shares)
     }
 
-    /// 켠 채 박스에서 클로드와 코덱스를 모두 끄면, 끈 것과 같이 멈추고 읽어 둔 것을 버린다.
+    /// 켠 채 박스에서 작업별 자료가 있는 AI를 모두 끄면, 끈 것과 같이 멈추고 읽어 둔 것을 버린다.
     /// 다시 켜면 새로 읽고, 그 사이 끝난 옛 계산은 끼어들지 않는다.
     func test읽을AI를모두빼면멈추고버린다() {
         weak var first: SpyScanner?
@@ -118,17 +124,17 @@ final class TaskShareCenterTests: XCTestCase {
         }
         center.apply(isOn: true, items: four)
         started.wait()
-        center.apply(isOn: true, items: [UsageItem(.grok)])
+        center.apply(isOn: true, items: [own])
         XCTAssertEqual(center.shares, [:])
         center.apply(isOn: true, items: four)
-        XCTAssertEqual(center.shares, ["claude": .calculating, "codex": .calculating])
+        XCTAssertEqual(center.shares, every(.calculating))
         var seen: [[String: TaskShareState]?] = []
         center.onChange = { seen.append($0) }
         gate.signal()
         wait(for: [canceled], timeout: 5)
         pump { center.shares?["claude"] != .calculating }
         let new = TaskShareState.ready([TaskShareRow(name: "새 작업", percent: 100)])
-        XCTAssertEqual(seen, [["claude": new, "codex": new]], "옛 결과가 한 번도 보이지 않는다")
+        XCTAssertEqual(seen, [every(new)], "옛 결과가 한 번도 보이지 않는다")
         XCTAssertEqual(made, 2)
         pump { first == nil }
         XCTAssertNil(first, "옛 제목을 든 객체가 남지 않는다")
@@ -146,15 +152,15 @@ final class TaskShareCenterTests: XCTestCase {
         spy.gate.signal()
         wait(for: [canceled], timeout: 5)
         spy.started.wait()
-        XCTAssertEqual(spy.asked, [[.claude, .codex], [.codex]])
+        XCTAssertEqual(spy.asked, [Set(Provider.defaultEnabled), [.codex]])
         XCTAssertEqual(center.shares, ["codex": .calculating], "멈춘 계산의 결과는 쓰지 않는다")
         // 다시 켠 AI는 옛 값이 아니라 계산 중부터 시작한다.
         center.apply(isOn: true, items: four)
-        XCTAssertEqual(center.shares, ["claude": .calculating, "codex": .calculating])
+        XCTAssertEqual(center.shares, every(.calculating))
         spy.gate.signal()
         spy.gate.signal()
         pump { center.shares?["claude"] == self.done }
-        XCTAssertEqual(spy.asked.last, [.claude, .codex])
+        XCTAssertEqual(spy.asked.last, Set(Provider.defaultEnabled))
     }
 
     /// 도는 중의 새로고침은 겹쳐 돌지 않고 끝난 뒤 한 번만 더 돈다.
@@ -193,7 +199,7 @@ final class TaskShareSettingTests: XCTestCase {
 
     /// 실제 사용량 그림에는 작업 제목이 들어갈 자리가 없다.
     func test실제사용량그림에는작업이없다() {
-        let scene = SnapshotCommand.liveScene(model: BoxModel(rows: TaskShareScenes.rows()))
+        let scene = SnapshotCommand.liveScene(model: BoxModel(rows: Array(TaskShareScenes.rows().prefix(4))))
         XCTAssertTrue(scene.showsDetail)
         XCTAssertNil(scene.taskPanel)
     }
@@ -207,7 +213,7 @@ final class TaskShareSettingTests: XCTestCase {
 @MainActor
 final class TaskShareWindowTests: XCTestCase {
 
-    private let model = BoxModel(rows: TaskShareScenes.rows())
+    private let model = BoxModel(rows: Array(TaskShareScenes.rows().prefix(4)))
     private let share = TaskShareState.ready([
         TaskShareRow(name: "여행 앱 로그인 고치기", percent: 70), TaskShareRow(name: "블로그 글 초안", percent: 30),
     ])
