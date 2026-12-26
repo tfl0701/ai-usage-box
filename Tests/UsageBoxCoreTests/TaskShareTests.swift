@@ -1,0 +1,443 @@
+import Foundation
+import XCTest
+@testable import UsageBoxCore
+
+/// 순위와 비중의 셈. 이름과 수는 모두 지어낸 것이다.
+final class TaskShareRankingTests: XCTestCase {
+
+    private func rows(_ amounts: [(String, Double)], last: [String: Double] = [:]) -> [TaskShareRow] {
+        TaskShareRanking.state(for: amounts.map {
+            TaskAmount(key: $0.0, name: $0.0, amount: $0.1, lastUsed: last[$0.0] ?? 0)
+        }).rows
+    }
+
+    func test많이쓴차례로보인다() {
+        XCTAssertEqual(rows([("나", 20), ("가", 70), ("다", 10)]), [
+            TaskShareRow(name: "가", percent: 70), TaskShareRow(name: "나", percent: 20),
+            TaskShareRow(name: "다", percent: 10),
+        ])
+    }
+
+    func test양이같으면최근에쓴것이먼저다() {
+        XCTAssertEqual(rows([("옛것", 5), ("새것", 5)], last: ["옛것": 1, "새것": 2]).map(\.name), ["새것", "옛것"])
+    }
+
+    func test넷까지는그대로다섯부터는기타로묶는다() {
+        XCTAssertEqual(rows([("가", 4), ("나", 3), ("다", 2), ("라", 1)]).map(\.name), ["가", "나", "다", "라"])
+        let five = rows([("가", 30), ("나", 20), ("다", 10), ("라", 20.5), ("마", 9.5), ("바", 10)])
+        XCTAssertEqual(five.map(\.name), ["가", "라", "나", "기타 3개"])
+        XCTAssertEqual(five.last?.percent, 29, "기타는 3위보다 커도 마지막이다")
+    }
+
+    func test합은늘100이고조금이라도쓴것은1아래로내려가지않는다() {
+        XCTAssertEqual(TaskShareRanking.wholePercents([1, 1, 1]), [34, 33, 33])
+        XCTAssertEqual(TaskShareRanking.wholePercents([1_000_000, 1, 1]), [98, 1, 1])
+        XCTAssertEqual(TaskShareRanking.wholePercents([7]), [100])
+        var random = SystemRandomNumberGenerator()
+        for _ in 0..<500 {
+            let amounts = (0..<Int.random(in: 1...4, using: &random))
+                .map { _ in pow(10, Double.random(in: -3...9, using: &random)) }.sorted(by: >)
+            let percents = TaskShareRanking.wholePercents(amounts)
+            XCTAssertEqual(percents.reduce(0, +), 100, "\(amounts)")
+            XCTAssertGreaterThanOrEqual(percents.min()!, 1, "\(amounts)")
+            XCTAssertEqual(percents, percents.sorted(by: >), "\(amounts)")
+        }
+    }
+
+    func test쓴것이없으면기록없음이다() {
+        XCTAssertEqual(TaskShareRanking.state(for: []), .empty)
+        XCTAssertEqual(TaskShareRanking.state(for: [TaskAmount(key: "a", name: "a", amount: 0, lastUsed: 1)]), .empty)
+    }
+
+    func test1위는혼자이거나5만큼앞설때만강조한다() {
+        func state(_ p: Int...) -> TaskShareState { .ready(p.map { TaskShareRow(name: "가", percent: $0) }) }
+        XCTAssertTrue(state(100).emphasizesFirst)
+        XCTAssertTrue(state(26, 21, 9, 44).emphasizesFirst)
+        XCTAssertFalse(state(52, 48).emphasizesFirst)
+        XCTAssertFalse(TaskShareState.empty.emphasizesFirst)
+    }
+
+    func test화면읽기는비중다음에모든AI의한도를읽는다() {
+        let rows = [
+            ItemRow(item: UsageItem(.claude), weekly: LimitReading(window: .weekly, usedPercent: 86, resetsAt: nil)),
+            ItemRow(item: UsageItem(.grok), issue: .needsLogin),
+        ]
+        let text = TaskShareText.spoken(
+            item: UsageItem(.claude), state: .ready([TaskShareRow(name: "블로그 글 초안", percent: 100)]),
+            model: BoxModel(rows: rows)
+        )
+        XCTAssertEqual(text, "클로드 사용량 중 작업별 비중. 최근 24시간 · 이 맥의 기록으로 추정. 블로그 글 초안 100%. "
+            + "클로드 주간 한도 86% 사용, 초기화 시각 미확인. 그록 주간 한도 값 없음. 로그인 필요 · 기록 없음")
+        XCTAssertEqual(TaskShareText.title(for: UsageItem(.codex)), "코덱스 사용량 중 폴더별 비중")
+    }
+}
+
+final class TokenWeightTests: XCTestCase {
+    func test종류마다공개가격의비율을쓴다() {
+        let t = TokenCounts(input: 100, cacheWrite: 100, longCacheWrite: 40, cacheRead: 1000, output: 10)
+        XCTAssertEqual(TokenWeights.codex.amount(t), 405, accuracy: 1e-9, "100 + 75 + 80 + 100 + 50")
+        XCTAssertEqual(TokenWeights.claude(model: "claude-opus-5-6").amount(t), 1420, accuracy: 1e-9,
+                       "4 × (100 + 75 + 80 + 50 + 50)")
+    }
+
+    func test모델이름앞부분으로고른다() {
+        XCTAssertEqual(TokenWeights.claude(model: "claude-haiku-4-5-20251001"), .init(scale: 1, cacheRead: 0.1))
+        XCTAssertEqual(TokenWeights.claude(model: "claude-haiku-5-5"), .init(scale: 0.1, cacheRead: 0.1))
+        XCTAssertEqual(TokenWeights.claude(model: "처음 보는 모델"), .init(scale: 5, cacheRead: 0.1))
+    }
+}
+
+final class JSONLineTests: XCTestCase {
+
+    private func members(_ text: String) -> [String: String]? {
+        var out: [String: String] = [:]
+        let ok = Array(text.utf8).withUnsafeBufferPointer { buffer in
+            let line = JSONLine(buffer)
+            return line.eachMember { key, value in
+                out[String(decoding: buffer[key], as: UTF8.self)] =
+                    line.string(value) ?? String(decoding: buffer[value], as: UTF8.self)
+            }
+        }
+        return ok ? out : nil
+    }
+
+    func test칸을나눈다() {
+        XCTAssertEqual(
+            members(#" { "a" : "x\"}y\\" , "b":{"c":[1,{"d":"]}"}]},"n":12, "t":true ,"k":"\ud55c 글"} "#),
+            ["a": #"x"}y\"#, "b": #"{"c":[1,{"d":"]}"}]}"#, "n": "12", "t": "true", "k": "한 글"]
+        )
+        XCTAssertEqual(members("{}"), [:])
+    }
+
+    func test잘렸거나깨진줄은거절한다() {
+        let whole = #"{"a":"x\"y","b":{"c":[1,2]},"n":12}"#
+        for n in 0..<whole.count { XCTAssertNil(members(String(whole.prefix(n))), "\(n)") }
+        for text in ["[1]", "1", "{a:1}", #"{"a" 1}"#, #"{"a":}"#, #"{"a":1 "b":2}"#, whole + "}", "\u{0}\u{0}"] {
+            XCTAssertNil(members(text), text)
+        }
+    }
+
+    func test아주깊게겹쳐도멈추지않는다() {
+        let deep = String(repeating: "[", count: 200_000) + String(repeating: "]", count: 200_000)
+        XCTAssertNotNil(members(#"{"a":\#(deep)}"#))
+    }
+
+    func test시각을읽는다() {
+        XCTAssertEqual(LogTime.seconds("1970-01-02T00:00:01Z"), 86_401)
+        let iso = ISO8601DateFormatter()
+        for text in ["2026-03-14T10:20:30Z", "2024-02-29T23:59:59Z", "2026-12-31T00:00:00+09:00", "2027-01-01T01:02:03-05:30"] {
+            XCTAssertEqual(LogTime.seconds(text), iso.date(from: text)?.timeIntervalSince1970, text)
+        }
+        XCTAssertEqual(LogTime.seconds("2026-03-14T10:20:30.250Z")!, LogTime.seconds("2026-03-14T10:20:30Z")! + 0.25, accuracy: 1e-6)
+        for text in ["", "어제", "2026-03-14", "2026-13-14T10:20:30Z", "2026-03-14T10:20:30", "2026-03-14T10:20:30+0"] {
+            XCTAssertNil(LogTime.seconds(text), text)
+        }
+    }
+}
+
+/// 지어낸 기록을 임시 폴더에 두고 훑는다. 진짜 기록은 읽지 않는다.
+final class TaskShareScannerTests: XCTestCase {
+
+    private var home: URL!
+    private let now = Date()
+
+    override func setUpWithError() throws {
+        home = FileManager.default.temporaryDirectory.appendingPathComponent("usagebox-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws { try FileManager.default.removeItem(at: home) }
+
+    // MARK: - 도구
+
+    private func url(_ path: String) -> URL { home.appendingPathComponent(path) }
+
+    private func stamp(_ hoursAgo: Double) -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.string(from: now.addingTimeInterval(-hoursAgo * 3600))
+    }
+
+    private func json(_ value: [String: Any]) -> String {
+        String(decoding: try! JSONSerialization.data(withJSONObject: value), as: UTF8.self) + "\n"
+    }
+
+    /// 만든 시각을 `created`시간 전으로 둔다.
+    private func write(_ path: String, _ text: String, created: Double = 1) throws {
+        let u = url(path)
+        try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: u)
+        try FileManager.default.setAttributes([.creationDate: now.addingTimeInterval(-created * 3600)], ofItemAtPath: u.path)
+    }
+
+    private func append(_ path: String, _ text: String) throws {
+        let h = try FileHandle(forWritingTo: url(path))
+        try h.seekToEnd()
+        try h.write(contentsOf: Data(text.utf8))
+        try h.close()
+    }
+
+    private func reply(
+        _ session: String, id: String?, output: Int, hoursAgo: Double = 1, cwd: String = "/tmp/여름 여행",
+        model: String = "claude-opus-5-6"
+    ) -> String {
+        var message: [String: Any] = [
+            "model": model, "content": [["type": "text", "text": "본문 \"usage\":{\"output_tokens\":999999}"]],
+            "usage": ["input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+                      "output_tokens": output],
+        ]
+        message["id"] = id
+        return json(["type": "assistant", "sessionId": session, "timestamp": stamp(hoursAgo), "cwd": cwd, "message": message])
+    }
+
+    private func title(_ session: String, custom: String) -> String {
+        json(["type": "custom-title", "sessionId": session, "customTitle": custom])
+    }
+
+    private func title(_ session: String, ai: String) -> String {
+        json(["type": "ai-title", "sessionId": session, "aiTitle": ai])
+    }
+
+    private func codex(_ cwd: String, _ counts: [(total: Int, last: Int?, hoursAgo: Double)]) -> String {
+        json(["type": "session_meta", "timestamp": stamp(30), "payload": ["cwd": cwd]]) + counts.map { c in
+            var info: [String: Any] = ["total_token_usage": ["input_tokens": 0, "cached_input_tokens": 0, "output_tokens": c.total]]
+            if let last = c.last { info["last_token_usage"] = ["input_tokens": 0, "cached_input_tokens": 0, "output_tokens": last] }
+            return json(["type": "event_msg", "timestamp": stamp(c.hoursAgo), "payload": ["type": "token_count", "info": info]])
+        }.joined()
+    }
+
+    private func scan(_ scanner: TaskShareScanner, _ provider: Provider = .claude, now: Date? = nil) -> TaskShareState {
+        scanner.scan([provider], now: now ?? self.now, isCancelled: { false })![provider]!
+    }
+
+    private func scan(_ provider: Provider = .claude) -> TaskShareState { scan(TaskShareScanner(home: home.path), provider) }
+
+    private func ready(_ rows: (String, Int)...) -> TaskShareState {
+        .ready(rows.map { TaskShareRow(name: $0.0, percent: $0.1) })
+    }
+
+    // MARK: - 클로드
+
+    func test같은응답은줄과파일을통틀어한번만센다() throws {
+        // 응답 하나가 세 줄에 나뉘고, 이어 연 대화가 그 응답을 새 파일에 옮겨 적었다.
+        let first = reply("a", id: "m1", output: 10) + reply("a", id: "m1", output: 60) + reply("a", id: "m1", output: 60)
+        try write(".claude/projects/p/z.jsonl", first + title("a", custom: "앞 작업"), created: 5)
+        try write(".claude/projects/p/b.jsonl",
+                  reply("b", id: "m1", output: 60) + reply("b", id: "m2", output: 40) + title("b", custom: "이어 연 작업"))
+        XCTAssertEqual(scan(), ready(("앞 작업", 60), ("이어 연 작업", 40)))
+    }
+
+    func test하위작업은부모에합친다() throws {
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 50) + title("a", ai: "큰 작업"))
+        try write(".claude/projects/p/a/subagents/agent-1.jsonl", reply("다른아이디", id: "m2", output: 30))
+        try write(".claude/projects/p/b.jsonl", reply("b", id: "m3", output: 20) + title("b", ai: "작은 작업"))
+        XCTAssertEqual(scan(), ready(("큰 작업", 80), ("작은 작업", 20)))
+    }
+
+    func test하위작업만최근이어도부모의제목을쓴다() throws {
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 50, hoursAgo: 40) + title("a", custom: "오래 도는 작업"))
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-30 * 3600)], ofItemAtPath: url(".claude/projects/p/a.jsonl").path)
+        try write(".claude/projects/p/a/subagents/agent-1.jsonl", reply("a", id: "m2", output: 30))
+        XCTAssertEqual(scan(), ready(("오래 도는 작업", 100)))
+    }
+
+    func test직접지은제목이먼저이고마지막것을쓴다() throws {
+        try write(".claude/projects/p/a.jsonl",
+                  reply("a", id: "m1", output: 1) + title("a", custom: "처음") + title("a", custom: "나중\n 제목")
+                  + title("a", ai: "자동 제목"))
+        XCTAssertEqual(scan(), ready(("나중 제목", 100)))
+        try append(".claude/projects/p/a.jsonl", title("a", custom: ""))
+        XCTAssertEqual(scan(), ready(("자동 제목", 100)), "지운 제목은 쓰지 않는다")
+    }
+
+    func test제목이없으면폴더이름을붙인다() throws {
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 1))
+        XCTAssertEqual(scan(), ready(("폴더 · 여름 여행", 100)))
+    }
+
+    func test최근24시간만센다() throws {
+        try write(".claude/projects/p/a.jsonl",
+                  reply("a", id: "m1", output: 900, hoursAgo: 25) + reply("a", id: "m2", output: 25, hoursAgo: 23) + title("a", ai: "가"))
+        try write(".claude/projects/p/b.jsonl", reply("b", id: "m3", output: 75) + title("b", ai: "나"))
+        let scanner = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scan(scanner), ready(("나", 75), ("가", 25)))
+        // 파일이 그대로여도 시간이 지나면 창에서 빠진다.
+        XCTAssertEqual(scan(scanner, now: now.addingTimeInterval(2 * 3600)), ready(("나", 100)))
+    }
+
+    func test모델마다가격의차이를반영한다() throws {
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 100) + title("a", ai: "가"))
+        try write(".claude/projects/p/b.jsonl", reply("b", id: "m2", output: 1000, model: "claude-haiku-5-5") + title("b", ai: "나"))
+        XCTAssertEqual(scan(), ready(("가", 80), ("나", 20)))
+    }
+
+    // MARK: - 코덱스
+
+    func test누적값은늘어난만큼만센다() throws {
+        try write(".codex/sessions/2026/03/14/a.jsonl",
+                  codex("/tmp/여행 지도", [(1000, 1000, 30), (1000, 0, 2), (1030, 30, 2), (1030, 30, 1)]))
+        try write(".codex/sessions/2026/03/14/b.jsonl", codex("/tmp/가계부", [(20, 20, 3)]))
+        try write(".codex/sessions/2026/03/14/c.jsonl", codex("/tmp/여행 지도/", [(50, 50, 3)]))
+        XCTAssertEqual(scan(.codex), ready(("여행 지도", 80), ("가계부", 20)))
+    }
+
+    func test이어받은누적값과다시시작한누적값() throws {
+        try write(".codex/sessions/a.jsonl", codex("/tmp/가", [(5000, 40, 3), (5010, 10, 2), (30, 30, 1)]))
+        try write(".codex/sessions/b.jsonl", codex("/tmp/나", [(20, nil, 3)]))
+        XCTAssertEqual(scan(.codex), ready(("가", 80), ("나", 20)))
+    }
+
+    // MARK: - 읽는 방식
+
+    func test다음부터는늘어난부분만읽는다() throws {
+        let path = ".claude/projects/p/a.jsonl"
+        try write(path, reply("a", id: "m1", output: 50) + title("a", ai: "가"))
+        try write(".claude/projects/p/b.jsonl", reply("b", id: "m2", output: 50) + title("b", ai: "나"))
+        let scanner = TaskShareScanner(home: home.path)
+        _ = scan(scanner)
+        XCTAssertGreaterThan(scanner.lastBytesRead, 0)
+        _ = scan(scanner)
+        XCTAssertEqual(scanner.lastBytesRead, 0, "바뀐 것이 없으면 읽지 않는다")
+
+        let more = reply("a", id: "m3", output: 100)
+        try append(path, more)
+        XCTAssertEqual(scan(scanner), ready(("가", 75), ("나", 25)))
+        XCTAssertEqual(scanner.lastBytesRead, more.utf8.count)
+    }
+
+    func test쓰는중인마지막줄은다음에읽는다() throws {
+        let path = ".claude/projects/p/a.jsonl"
+        let line = reply("a", id: "m2", output: 60)
+        let cut = line.index(line.startIndex, offsetBy: line.count / 2)
+        try write(path, reply("a", id: "m1", output: 20) + title("a", ai: "가") + line[..<cut])
+        try write(".claude/projects/p/b.jsonl", reply("b", id: "m3", output: 20) + title("b", ai: "나"))
+        let scanner = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scan(scanner).rows.map(\.percent), [50, 50])
+        try append(path, String(line[cut...]))
+        XCTAssertEqual(scan(scanner), ready(("가", 80), ("나", 20)))
+    }
+
+    func test파일이줄거나고쳐쓰이면처음부터다시읽는다() throws {
+        let path = ".claude/projects/p/a.jsonl"
+        try write(path, reply("a", id: "m1", output: 50) + title("a", ai: "처음"))
+        let scanner = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scan(scanner), ready(("처음", 100)))
+
+        func rewrite(_ text: String) throws {   // 같은 파일을 비우고 다시 쓴다
+            let h = try FileHandle(forWritingTo: url(path))
+            try h.truncate(atOffset: 0)
+            try h.write(contentsOf: Data(text.utf8))
+            try h.close()
+        }
+        try rewrite(title("a", ai: "짧게") + reply("a", id: "m2", output: 1))
+        XCTAssertEqual(scan(scanner), ready(("짧게", 100)))
+        // 더 길어졌지만 앞부분이 달라졌다.
+        try rewrite((0..<9).map { reply("a", id: "n\($0)", output: 5) }.joined() + title("a", ai: "길게"))
+        try write(".claude/projects/p/b.jsonl", reply("b", id: "m9", output: 45) + title("b", ai: "나"), created: 2)
+        XCTAssertEqual(scan(scanner).rows.map(\.percent), [50, 50], "앞부분도 다시 세고 옛 값은 버린다")
+        XCTAssertTrue(scan(scanner).rows.contains { $0.name == "길게" })
+        try FileManager.default.removeItem(at: url(".claude/projects/p/b.jsonl"))
+        // 지운 파일은 잊는다.
+        try FileManager.default.removeItem(at: url(path))
+        XCTAssertEqual(scan(scanner), .empty)
+    }
+
+    func test깨진줄과아주긴줄은건너뛴다() throws {
+        let path = ".claude/projects/p/a.jsonl"
+        let huge = json(["type": "user", "sessionId": "a", "message": ["content": String(repeating: "가", count: 4_000_000)]])
+        XCTAssertGreaterThan(huge.utf8.count, LogReader.maxLine)
+        try write(path, reply("a", id: "m1", output: 30) + "{\"type\":\"assistant\",\n\n\u{0}\u{0}\n" + huge
+                  + reply("a", id: "m2", output: 50) + title("a", ai: "가"))
+        try write(".claude/projects/p/b.jsonl", reply("b", id: "m3", output: 20) + title("b", ai: "나"))
+        XCTAssertEqual(scan(), ready(("가", 80), ("나", 20)))
+    }
+
+    /// 읽는 자리의 크기와 줄의 경계가 어떻게 만나도 줄을 잃거나 두 번 주지 않는다.
+    func test읽는크기와상관없이줄이같다() throws {
+        let lines = ["", "a", "bb", String(repeating: "c", count: 15), String(repeating: "d", count: 16),
+                     String(repeating: "e", count: 40), "f", "", "gg"]
+        try write("x", lines.joined(separator: "\n") + "\n잘린 줄")
+        let path = home.resolvingSymlinksInPath().path
+        let real = realpath(path, nil)!
+        defer { free(real) }
+        for chunk in 1...20 {
+            for limit in [16, 64] {
+                var position = LogPosition()
+                var got: [String] = []
+                LogReader(chunk: chunk, maxLine: limit).read(
+                    String(cString: real) + "/x", from: &position, isCancelled: { false }, restart: {},
+                    line: { got.append(String(decoding: $0, as: UTF8.self)) }
+                )
+                let kept = lines.filter { $0.utf8.count < max(chunk, limit) }
+                XCTAssertEqual(got, kept, "\(chunk) \(limit)")
+            }
+        }
+    }
+
+    func test멈추면이어서읽는다() throws {
+        let path = ".claude/projects/p/a.jsonl"
+        let filler = json(["type": "user", "text": String(repeating: "x", count: 700_000)])
+        try write(path, reply("a", id: "m1", output: 5) + String(repeating: filler, count: 6)
+                  + reply("a", id: "m2", output: 5) + title("a", ai: "가"))
+        let scanner = TaskShareScanner(home: home.path)
+        var asked = 0
+        XCTAssertNil(scanner.scan([.claude], now: now, isCancelled: { asked += 1; return asked > 3 }))
+        let first = scanner.lastBytesRead
+        XCTAssertEqual(scan(scanner), ready(("가", 100)))
+        XCTAssertGreaterThan(first, 0)
+        XCTAssertGreaterThan(scanner.lastBytesRead, 0)
+    }
+
+    // MARK: - 읽지 않는 것
+
+    func test폴더가없으면기록없음이다() {
+        XCTAssertEqual(scan(), .empty)
+        XCTAssertEqual(scan(.codex), .empty)
+    }
+
+    func test권한이없으면자료없음이고파일하나면그것만뺀다() throws {
+        try XCTSkipIf(getuid() == 0, "관리자는 모두 읽을 수 있다")
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 5) + title("a", ai: "가"))
+        try write(".claude/projects/p/b.jsonl", reply("b", id: "m2", output: 5) + title("b", ai: "나"))
+        chmod(url(".claude/projects/p/b.jsonl").path, 0)
+        XCTAssertEqual(scan(), ready(("가", 100)))
+        chmod(url(".claude/projects").path, 0)
+        XCTAssertEqual(scan(), .unavailable)
+        chmod(url(".claude/projects").path, 0o755)
+    }
+
+    func test심볼릭링크를따라가지않는다() throws {
+        let secret = reply("s", id: "s1", output: 500) + title("s", ai: "밖의 작업")
+        try write("outside/p/s.jsonl", secret)
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 5) + title("a", ai: "가"))
+        let fm = FileManager.default
+        try fm.createSymbolicLink(at: url(".claude/projects/p/link.jsonl"), withDestinationURL: url("outside/p/s.jsonl"))
+        try fm.createSymbolicLink(at: url(".claude/projects/q"), withDestinationURL: url("outside/p"))
+        XCTAssertEqual(scan(), ready(("가", 100)))
+        // 기록 폴더 자체나 그 위가 링크여도 마찬가지다.
+        try fm.createDirectory(at: url(".codex"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: url(".codex/sessions"), withDestinationURL: url("outside"))
+        XCTAssertEqual(scan(.codex), .unavailable)
+        try fm.removeItem(at: url(".claude"))
+        try fm.createDirectory(at: url("elsewhere"), withIntermediateDirectories: true)
+        try fm.moveItem(at: url("outside"), to: url("elsewhere/projects"))
+        try fm.createSymbolicLink(at: url(".claude"), withDestinationURL: url("elsewhere"))
+        XCTAssertEqual(scan(), .unavailable)
+    }
+
+    func test고르지않은AI의기록은읽지않는다() throws {
+        try write(".claude/projects/p/a.jsonl", reply("a", id: "m1", output: 5))
+        let scanner = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scanner.scan([.codex], now: now, isCancelled: { false }), [.codex: .empty])
+        XCTAssertEqual(scanner.lastBytesRead, 0)
+    }
+
+    func test이름을한줄로다듬는다() {
+        XCTAssertEqual(TaskName.clean("  가\n\t나\u{202E}다  "), "가 나 다")
+        XCTAssertEqual(TaskName.clean("👩‍💻 작업"), "👩‍💻 작업")
+        XCTAssertEqual(TaskName.clean(String(repeating: "가", count: 500)).count, 200)
+        XCTAssertNil(TaskName.folder(""))
+        XCTAssertEqual(TaskName.folder("/tmp/여행 지도/"), "여행 지도")
+    }
+}

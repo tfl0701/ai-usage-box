@@ -21,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let backgroundStore = BackgroundStore(defaults: .standard)
     private let backgroundModel: BackgroundModel
     private var backgroundWindow: BackgroundWindowController?
+    /// 작업별 비중. 메뉴에서 켜야만 기록을 읽는다.
+    private let taskShare = TaskShareCenter()
 
     override init() {
         let store = ItemConfigStore(defaults: .standard)
@@ -45,6 +47,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         c.menu = makeMenu()
         controller = c
         presenter.draw = { [weak c] model in c?.update(model: model) }
+        taskShare.onChange = { [weak c] shares in c?.setTaskShares(shares) }
+        applyTaskShare()
 
         Task {
             // 어디서 시작한 조회든 끝나면 화면이 갱신되게, 엔진이 새 판을 밀어 주게 한다.
@@ -127,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshNow() {
+        taskShare.refresh()
         Task { await self.refresh() }
     }
 
@@ -177,6 +182,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let background = NSMenuItem(title: "배경 조절…", action: #selector(menuBackground), keyEquivalent: "")
         background.target = self
         menu.addItem(background)
+
+        let share = NSMenuItem(title: TaskShareText.menuTitle, action: #selector(menuToggleTaskShare), keyEquivalent: "")
+        share.target = self
+        share.state = Settings.taskShare(defaults) ? .on : .off
+        menu.addItem(share)
 
         // 직접 추가한 AI가 있을 때만 지우기 하위 메뉴를 둔다. 기본 다섯은 지울 수 없다.
         if !config.custom.isEmpty {
@@ -241,11 +251,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configSeq += 1
         let seq = configSeq
         addWindow?.setBoxFull(config.isFull)
+        applyTaskShare()
         Task { [config] in
             await self.engine.apply(config: config, seq: seq)
             guard thenRefresh else { return }
             await self.engine.refresh()
         }
+    }
+
+    private func applyTaskShare() {
+        taskShare.apply(isOn: Settings.taskShare(defaults), items: config.enabledItems)
+    }
+
+    @objc private func menuToggleTaskShare() {
+        Settings.toggleTaskShare(defaults) {
+            let alert = NSAlert()
+            alert.messageText = "작업 제목과 폴더 이름이 화면에 보여요."
+            alert.informativeText = "화면을 공유할 때 다른 사람도 볼 수 있어요."
+            alert.addButton(withTitle: "켜기")
+            alert.addButton(withTitle: "취소")
+            return alert.runModal() == .alertFirstButtonReturn
+        }
+        applyTaskShare()
     }
 
     /// 배경 조절 창을 연다. 박스와 겹치지 않게 놓는다.

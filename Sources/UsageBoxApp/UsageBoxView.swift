@@ -15,18 +15,32 @@ public struct DetailBoxView: View {
     /// 다시 그리기 번호. SwiftUI는 받은 값이 모두 같으면 다시 그리지 않을 수 있다.
     /// 모델에 없는 것(시간대, 배경색)이 바뀌면 이 번호를 올려 처음부터 다시 그리게 한다.
     public let drawing: Int
+    /// 가리킨 AI의 작업별 비중. nil이면 한도만 보인다.
+    let panel: TaskPanel?
 
-    public init(model: BoxModel, maxHeight: CGFloat? = nil, scrollOffset: CGFloat = 0, drawing: Int = 0) {
+    init(model: BoxModel, panel: TaskPanel? = nil, maxHeight: CGFloat? = nil,
+         scrollOffset: CGFloat = 0, drawing: Int = 0) {
         self.drawing = drawing
+        self.panel = panel
         self.model = model
         self.maxHeight = maxHeight
         self.scrollOffset = scrollOffset
     }
 
     /// 제한이 걸렸을 때 밀어 올릴 수 있는 최대량.
-    public static func scrollRange(model: BoxModel, maxHeight: CGFloat?) -> CGFloat {
+    static func scrollRange(model: BoxModel, panel: TaskPanel? = nil, maxHeight: CGFloat?) -> CGFloat {
         guard let maxHeight else { return 0 }
-        return max(0, BoxMetrics.height(for: model) - maxHeight)
+        return max(0, height(model: model, panel: panel) - maxHeight)
+    }
+
+    static func height(model: BoxModel, panel: TaskPanel?) -> CGFloat {
+        panel?.height(for: model) ?? BoxMetrics.height(for: model)
+    }
+
+    /// 그림자 여백을 더한 창 크기.
+    static func panelSize(model: BoxModel, panel: TaskPanel?) -> CGSize {
+        CGSize(width: BoxMetrics.width(for: model) + BoxMetrics.shadowMargin * 2,
+               height: height(model: model, panel: panel) + BoxMetrics.shadowMargin * 2)
     }
 
     /// 높이 제한이 걸리면 본문만 밀어 올려 보여 준다. 아니면 전처럼 제 높이로 둔다.
@@ -35,7 +49,7 @@ public struct DetailBoxView: View {
     /// 스스로 구를 수 없다. 그래서 박스 위에서 받은 휠 입력만큼 여기서 밀어 올린다.
     @ViewBuilder
     private var sized: some View {
-        let full = BoxMetrics.height(for: model)
+        let full = Self.height(model: model, panel: panel)
         if let maxHeight, maxHeight < full {
             content
                 .frame(width: BoxMetrics.width(for: model), height: full, alignment: .top)
@@ -55,9 +69,14 @@ public struct DetailBoxView: View {
 
     private var content: some View {
         VStack(spacing: 0) {
-            header
+            if let panel {
+                TaskShareView(panel: panel, width: contentWidth)
+                taskHeader
+            } else {
+                header
+            }
             ForEach(Array(model.rows.enumerated()), id: \.element.id) { index, row in
-                if index > 0 {
+                if index > 0, panel == nil {
                     Rectangle()
                         .fill(BoxColor.rowSeparator)
                         .frame(width: contentWidth, height: BoxMetrics.rowSeparator)
@@ -66,7 +85,7 @@ public struct DetailBoxView: View {
             }
         }
         .padding(.horizontal, BoxMetrics.horizontalPadding)
-        .padding(.bottom, BoxMetrics.bottomPadding)
+        .padding(.bottom, panel == nil ? BoxMetrics.bottomPadding : TaskMetrics.bottomPadding)
     }
 
     public var body: some View {
@@ -76,6 +95,9 @@ public struct DetailBoxView: View {
             RoundedRectangle(cornerRadius: BoxMetrics.cornerRadius)
                 .strokeBorder(BoxColor.innerBorder, lineWidth: 1)
         )
+        .overlay(alignment: panel?.tip?.isAtBottom == true ? .bottomLeading : .topLeading) {
+            if let tip = panel?.tip { TaskTip(tip: tip) }
+        }
         .compositingGroup()
         .shadow(color: BoxColor.shadowFar, radius: 10, x: 0, y: 8)
         .shadow(color: BoxColor.shadowNear, radius: 2.5, x: 0, y: 2)
@@ -106,6 +128,25 @@ public struct DetailBoxView: View {
         .accessibilityLabel("주간 사용량, 초기화 시각")
     }
 
+    /// 작업별 비중 아래에 놓는 한도의 머리. 앞의 수와 뜻이 달라 «한도 사용률»이라고 적는다.
+    private var taskHeader: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(BoxColor.headerRule)
+                .frame(width: contentWidth, height: BoxMetrics.headerRule)
+            HStack(spacing: 0) {
+                Text("주간").frame(width: BoxMetrics.nameWidth(for: model), alignment: .leading)
+                Text("초기화 시각").frame(width: BoxMetrics.midWidth, alignment: .leading)
+                Text("한도 사용률").fixedSize().frame(width: BoxMetrics.valueWidth, alignment: .trailing)
+            }
+            .font(BoxFont.header)
+            .foregroundStyle(BoxColor.quiet)
+            .frame(width: contentWidth, height: TaskMetrics.headerHeight - BoxMetrics.headerRule)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("주간, 초기화 시각, 한도 사용률")
+    }
+
     // MARK: - 회사 한 묶음
 
     private func rowView(_ row: ItemRow) -> some View {
@@ -124,7 +165,7 @@ public struct DetailBoxView: View {
                     .accessibilityLabel(text)
             }
         }
-        .padding(.vertical, BoxMetrics.rowPadding)
+        .padding(.vertical, panel == nil ? BoxMetrics.rowPadding : TaskMetrics.groupPadding)
     }
 
     // MARK: - 한 줄
@@ -178,7 +219,7 @@ public struct DetailBoxView: View {
                     .foregroundStyle(BoxColor.quiet)
             }
         }
-        .frame(width: BoxMetrics.midWidth)
+        .frame(width: BoxMetrics.midWidth, alignment: panel == nil ? .center : .leading)
     }
 
     private func valueCell(reading: LimitReading?, muted: Bool) -> some View {

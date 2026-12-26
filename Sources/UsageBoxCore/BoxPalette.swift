@@ -184,6 +184,10 @@ public struct BoxPalette: Sendable, Equatable {
     public var limit: BoxRGBA
     public var symbol: BoxRGBA
 
+    /// 작업별 비중의 막대와 수치, 막대의 바탕.
+    public var accent: BoxRGBA
+    public var barTrack: BoxRGBA
+
     /// 대체 마크 타일.
     public var markTile: BoxRGBA
 
@@ -223,6 +227,8 @@ public struct BoxPalette: Sendable, Equatable {
             warn: BoxRGBA(hex: 밝은글자 ? 0xFFC365 : 0x795000),
             limit: BoxRGBA(hex: 밝은글자 ? 0xFF9189 : 0xAC1825),
             symbol: BoxRGBA(hex: 밝은글자 ? 0xFFD08A : 0x764100),
+            accent: BoxRGBA(hex: 밝은글자 ? 0xB9AFFF : 0x5140C8),
+            barTrack: BoxRGBA(hex: 밝은글자 ? 0x40506A : 0xD0D5EB),
             // 마크는 원래 색과 투명도를 유지한다. 대체 글자 타일도
             // 밝기를 따라가지 않고 #405164로 고정해 흰 글자가 읽히게 둔다.
             markTile: BoxRGBA(hex: 0x405164),

@@ -11,7 +11,7 @@ enum CLI {
       사용량 --snapshot <png> --live
                                    켜 둔 AI를 한 번 조회해 실제 사용량을 그림으로 저장한다
       사용량 --snapshot <png> --scene <이름>
-                                   표본 장면을 그린다 (\(SnapshotScenes.names.joined(separator: ", ")))
+                                   표본 장면을 그린다 (\((SnapshotScenes.names + TaskShareScenes.names).joined(separator: ", ")))
       사용량 --snapshot-all <폴더>  표본 장면을 모두 그린다
              … --photo <그림>      사진 바탕 장면(bg-photo-…)의 뒤에 깔 그림
       사용량 --measure [초]         창을 띄우지 않고 같은 View와 아이콘을 올린 뒤
@@ -274,20 +274,25 @@ enum SnapshotCommand {
         let target: SnapshotScene
         switch source {
         case .scene(let scene):
-            guard let s = SnapshotScenes.scene(scene) ?? BackgroundSamples.scene(scene) else {
+            guard let s = SnapshotScenes.scene(scene) ?? TaskShareScenes.scene(scene)
+                ?? BackgroundSamples.scene(scene) else {
                 FileHandle.standardError.write(Data("모르는 장면: \(scene)\n".utf8))
                 return 2
             }
             target = s
         case .live:
-            let model = LiveQuery.model()
-            // 모두 꺼져 있으면 상세에 보일 줄이 없으므로 «AI 켜기» 박스만 그린다.
-            target = SnapshotScene(model: model, showsDetail: !model.isEmpty)
+            target = liveScene(model: LiveQuery.model())
         }
 
         guard write(target, to: path) else { return 1 }
         print("그림 저장: \(path)")
         return 0
+    }
+
+    /// 실제 사용량을 담은 그림. 공유하기 쉬운 그림이라 **작업 제목과 폴더 이름은 넣지 않는다**.
+    /// 모두 꺼져 있으면 상세에 보일 줄이 없으므로 «AI 켜기» 박스만 그린다.
+    static func liveScene(model: BoxModel) -> SnapshotScene {
+        SnapshotScene(model: model, showsDetail: !model.isEmpty)
     }
 
     static func runAll(directory: String) -> Int32 {
@@ -296,8 +301,9 @@ enum SnapshotCommand {
         let dir = URL(fileURLWithPath: directory, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var failed = 0
-        for name in SnapshotScenes.names + BackgroundSamples.names {
-            guard let scene = SnapshotScenes.scene(name) ?? BackgroundSamples.scene(name) else { continue }
+        for name in SnapshotScenes.names + TaskShareScenes.names + BackgroundSamples.names {
+            guard let scene = SnapshotScenes.scene(name) ?? TaskShareScenes.scene(name)
+                ?? BackgroundSamples.scene(name) else { continue }
             let path = dir.appendingPathComponent("\(name).png").path
             if write(scene, to: path) {
                 print("그림 저장: \(path)")
@@ -395,7 +401,8 @@ enum SnapshotCommand {
         BoxPalette.current = .make(scene.background, reduceTransparency: scene.reduceTransparency)
         defer { BoxPalette.current = saved }
 
-        let detailHeight = BoxGeometry.detailHeight(for: scene.model)
+        var panel = scene.taskPanel
+        let detailHeight = DetailBoxView.height(model: scene.model, panel: panel)
         let compact = CompactBoxView(model: scene.model, slotsPerRow: scene.slotsPerRow)
         compact.forceFallbackMarks = scene.fallbackMarks
         let compactBox = compact.boxSize
@@ -419,19 +426,30 @@ enum SnapshotCommand {
             }
         }
 
+        // 작업별 비중을 켠 상세는 박스 가운데에 맞춰 위나 아래에 놓이고, 가리킨 칸으로 모서리를 내민다.
+        let detailWidth = BoxMetrics.width(for: scene.model)
+        let compactX = panel == nil ? 0 : max(0, (detailWidth - compactBox.width) / 2)
+        let detailX = panel == nil ? 0 : max(0, (compactBox.width - detailWidth) / 2)
+        let compactY = scene.detailAbove ? detailHeight + BoxGeometry.gap : 0
+        let detailY = scene.detailAbove ? 0 : compactBox.height + BoxGeometry.gap
+        if let index = scene.model.rows.firstIndex(where: { $0.id == panel?.item.id }) {
+            let slot = BoxGeometry.slotCenterX(index, perRow: compact.slotsInRow)
+            panel?.tip = .init(x: compactX + slot - detailX, isAtBottom: scene.detailAbove)
+        }
+
         compact.frame = CGRect(
-            origin: CGPoint(x: padding - CompactMetrics.shadowMargin,
-                            y: padding - CompactMetrics.shadowMargin),
+            origin: CGPoint(x: padding + compactX - CompactMetrics.shadowMargin,
+                            y: padding + compactY - CompactMetrics.shadowMargin),
             size: compact.panelSize
         )
         canvas.addSubview(compact)
 
         if scene.showsDetail {
-            let host = NSHostingView(rootView: DetailBoxView(model: scene.model))
-            let detailSize = BoxMetrics.panelSize(for: scene.model)
+            let host = NSHostingView(rootView: DetailBoxView(model: scene.model, panel: panel))
+            let detailSize = DetailBoxView.panelSize(model: scene.model, panel: panel)
             host.frame = CGRect(
-                x: padding - BoxMetrics.shadowMargin,
-                y: padding + compactBox.height + BoxGeometry.gap - BoxMetrics.shadowMargin,
+                x: padding + detailX - BoxMetrics.shadowMargin,
+                y: padding + detailY - BoxMetrics.shadowMargin,
                 width: detailSize.width,
                 height: detailSize.height
             )

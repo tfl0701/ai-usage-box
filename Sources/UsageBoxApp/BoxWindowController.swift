@@ -38,6 +38,16 @@ final class BoxEventView: NSView {
     /// 박스 위에서 받은 휠 입력. 상세가 스크롤될 때만 쓴다.
     var onScroll: ((CGFloat) -> Void)?
 
+    /// 박스 안에서 포인터가 움직인 것도 받나. 작업별 비중을 켰을 때만 받는다.
+    var tracksMovement = false {
+        didSet { if tracksMovement != oldValue { updateTrackingAreas() } }
+    }
+    var onPointerMoved: (() -> Void)?
+    /// 마지막으로 본 포인터 자리. 박스 왼쪽 위에서 잰다.
+    var pointer: CGPoint = .zero
+    /// 화면 읽기가 하나씩 짚을 칸. 비어 있으면 박스 전체가 한 덩이다.
+    var slots: [BoxSlotElement] = []
+
     private var tracking: NSTrackingArea?
     private var dragging = false
     private var startMouse: CGPoint = .zero
@@ -54,9 +64,11 @@ final class BoxEventView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
+        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways, .cursorUpdate]
+        if tracksMovement { options.insert(.mouseMoved) }
         let area = NSTrackingArea(
             rect: boxRect,
-            options: [.mouseEnteredAndExited, .activeAlways, .cursorUpdate],
+            options: options,
             owner: self
         )
         addTrackingArea(area)
@@ -72,7 +84,20 @@ final class BoxEventView: NSView {
         (dragging ? NSCursor.closedHand : NSCursor.openHand).set()
     }
 
-    override func mouseEntered(with event: NSEvent) { onHoverChanged?(true) }
+    private func notePointer(_ windowPoint: NSPoint) {
+        let point = convert(windowPoint, from: nil)
+        pointer = CGPoint(x: point.x - boxRect.minX, y: point.y - boxRect.minY)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        notePointer(event.locationInWindow)
+        onHoverChanged?(true)
+    }
+    override func mouseMoved(with event: NSEvent) {
+        guard tracksMovement else { return }
+        notePointer(event.locationInWindow)
+        onPointerMoved?()
+    }
     override func mouseExited(with event: NSEvent) { onHoverChanged?(false) }
 
     override func mouseDown(with event: NSEvent) {
@@ -116,6 +141,7 @@ final class BoxEventView: NSView {
         }
         // 손을 뗀 뒤 포인터가 안에 있으면 머무름을 다시 센다.
         if let window, boxRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) {
+            notePointer(window.mouseLocationOutsideOfEventStream)
             onHoverChanged?(true)
         }
     }
@@ -129,14 +155,53 @@ final class BoxEventView: NSView {
     /// 모두 껐을 때 «AI 켜기»는 눌러야 메뉴가 열린다. 마우스 없이도 열 수 있게
     /// 접근성에 누를 수 있는 단추로 알리고, 누름 동작으로 같은 메뉴를 연다.
     override func isAccessibilityElement() -> Bool { true }
-    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityRole() -> NSAccessibility.Role? { slots.isEmpty ? .button : .group }
     override func accessibilityLabel() -> String? { accessibilityTitle }
+    override func accessibilityChildren() -> [Any]? { slots.isEmpty ? super.accessibilityChildren() : slots }
     override func accessibilityPerformPress() -> Bool {
         guard let menu else { return false }
         // 마우스 자리가 아니라 박스 왼쪽 아래에 연다.
         menu.popUp(positioning: nil,
                    at: NSPoint(x: boxRect.minX, y: boxRect.maxY),
                    in: self)
+        return true
+    }
+}
+
+/// 화면 읽기가 짚는 AI 한 칸. 작업별 비중을 켰을 때만 있다.
+///
+/// 초점이 오면 기다리지 않고 그 AI의 상세를 띄우고, 떠나거나 Esc를 받으면 닫는다.
+final class BoxSlotElement: NSAccessibilityElement {
+    let itemID: String
+    private weak var box: BoxEventView?
+    /// 박스 왼쪽 위에서 잰 칸의 네모.
+    var slotRect: CGRect = .zero
+    var onFocus: ((Bool) -> Void)?
+    private var focused = false
+
+    init(itemID: String, box: BoxEventView) {
+        self.itemID = itemID
+        self.box = box
+        super.init()
+        setAccessibilityParent(box)
+        setAccessibilityRole(.button)
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityFrame() -> NSRect {
+        guard let box, let window = box.window else { return .zero }
+        let inView = slotRect.offsetBy(dx: box.boxRect.minX, dy: box.boxRect.minY)
+        return window.convertToScreen(box.convert(inView, to: nil))
+    }
+    override func isAccessibilityFocused() -> Bool { focused }
+    override func setAccessibilityFocused(_ value: Bool) {
+        guard value != focused else { return }
+        focused = value
+        onFocus?(value)
+    }
+    override func accessibilityPerformPress() -> Bool { box?.accessibilityPerformPress() ?? false }
+    override func accessibilityPerformCancel() -> Bool {
+        setAccessibilityFocused(false)
         return true
     }
 }
@@ -191,6 +256,12 @@ final class BoxWindowController {
     private var detailLimit: CGFloat?
     /// 제한이 걸린 상세를 위로 밀어 올린 양.
     private var detailScroll: CGFloat = 0
+    /// AI마다의 작업별 비중. nil이면 기능이 꺼진 것이고, 상세는 한도만 보인다.
+    private var shares: [String: TaskShareState]?
+    /// 상세 맨 위에 펼친 AI와 그 모습.
+    private(set) var taskPanel: TaskPanel?
+    /// 화면 읽기의 초점이 있는 AI. 포인터보다 먼저 따른다.
+    private var focusedID: String?
     /// 다시 그리기 번호(DetailBoxView.drawing).
     private var drawing = 0
     /// 화면 구성 변경과 시간대 변경 알림의 토큰. 창이 사라질 때 해제한다.
@@ -315,12 +386,41 @@ final class BoxWindowController {
         compactView.model = model
         eventView.accessibilityTitle = accessibilityTitle(for: model)
         applyCompactSize(from: oldSize, topLeft: oldTopLeft, boxFrame: oldFrame)
+        updateSlots()
+        resetDetail()
+    }
+
+    /// 작업별 비중을 넣는다. nil이면 끈 것이고, 상세와 화면 읽기에서 작업 정보를 모두 뺀다.
+    func setTaskShares(_ next: [String: TaskShareState]?) {
+        guard next != shares else { return }
+        shares = next
+        eventView.tracksMovement = next != nil
+        if next == nil { focusedID = nil }
+        updateSlots()
+        resetDetail()
+    }
+
+    /// 상세를 지금 값으로 처음부터 다시 잡는다.
+    private func resetDetail() {
         detailLimit = nil
         detailScroll = 0
-        detailHost.rootView = DetailBoxView(model: model, drawing: drawing)
-        detailHost.frame = CGRect(origin: .zero, size: BoxMetrics.panelSize(for: model))
-        detailPanel.setContentSize(detailHost.frame.size)
+        taskPanel = nil
+        layoutDetail()
         if detailShown { placeDetail() }
+    }
+
+    /// 지금 값과 높이 제한으로 상세를 그리고 창 크기를 맞춘다.
+    private func layoutDetail() {
+        detailHost.rootView = detailRoot()
+        var size = DetailBoxView.panelSize(model: model, panel: taskPanel)
+        if let detailLimit { size.height = detailLimit + BoxMetrics.shadowMargin * 2 }
+        detailHost.frame = CGRect(origin: .zero, size: size)
+        detailPanel.setContentSize(size)
+    }
+
+    private func detailRoot() -> DetailBoxView {
+        DetailBoxView(model: model, panel: taskPanel, maxHeight: detailLimit,
+                      scrollOffset: detailScroll, drawing: drawing)
     }
 
     /// 모델은 같은데 배경 조절 값이나 시간대가 바뀌었을 때.
@@ -329,8 +429,7 @@ final class BoxWindowController {
         drawing += 1
         compactView.needsDisplay = true
         // 상세는 SwiftUI라 뿌리를 갈아 끼워야 다시 그린다.
-        detailHost.rootView = DetailBoxView(model: model, maxHeight: detailLimit,
-                                            scrollOffset: detailScroll, drawing: drawing)
+        detailHost.rootView = detailRoot()
         detailHost.needsDisplay = true
     }
 
@@ -345,6 +444,10 @@ final class BoxWindowController {
 
     /// 상세의 뷰. 회귀 시험이 창을 띄우지 않고 그려 본다.
     var detailView: NSView { detailHost }
+
+    /// 누르기와 마우스 올림을 받는 뷰와 상세 창(시험용).
+    var boxView: BoxEventView { eventView }
+    var detailWindow: NSPanel { detailPanel }
 
     /// 추적 영역이 지금 잡고 있는 네모들.
     var trackingRects: [CGRect] { eventView.trackingAreas.map(\.rect) }
@@ -446,6 +549,10 @@ final class BoxWindowController {
     }
 
     private func placeDetail() {
+        if shares != nil, let index = pointedIndex() {
+            placeTaskDetail(index)
+            return
+        }
         let work = workArea()
         let local = work.toLocal(screenTopLeft: compactTopLeft)
         let full = BoxGeometry.detailHeight(for: model)
@@ -471,13 +578,81 @@ final class BoxWindowController {
         guard detailLimit != limit else { return }
         detailLimit = limit
         detailScroll = 0
-        detailHost.rootView = DetailBoxView(model: model, maxHeight: limit, scrollOffset: 0, drawing: drawing)
-        let size = CGSize(
-            width: BoxMetrics.panelSize(for: model).width,
-            height: (limit ?? BoxGeometry.detailHeight(for: model)) + BoxMetrics.shadowMargin * 2
+        layoutDetail()
+    }
+
+    // MARK: - 작업별 비중
+
+    /// 상세 맨 위에 펼칠 칸. 화면 읽기의 초점이 있으면 그 칸, 아니면 포인터에서 가장 가까운 칸.
+    private func pointedIndex() -> Int? {
+        if let focusedID, let index = model.rows.firstIndex(where: { $0.id == focusedID }) { return index }
+        return BoxGeometry.slotIndex(at: eventView.pointer, count: model.rows.count, perRow: compactView.slotsInRow)
+    }
+
+    private func share(of item: UsageItem) -> TaskShareState { shares?[item.id] ?? .unavailable }
+
+    /// 가리킨 AI의 비중을 맨 위에 펼친 상세를 박스 가운데에 맞춰 놓는다.
+    private func placeTaskDetail(_ index: Int) {
+        let item = model.rows[index].item
+        var panel = TaskPanel(item: item, state: share(of: item))
+        var lead = panel
+        lead.leadOnly = true
+        let work = workArea()
+        let width = BoxMetrics.width(for: model)
+        let compact = work.toLocal(screenTopLeft: compactTopLeft)
+        let place = BoxGeometry.taskDetailPlacement(
+            compactTopLeft: compact, compactSize: compactBoxSize, width: width,
+            fullHeight: panel.height(for: model), leadOnlyHeight: lead.height(for: model), workArea: work.size
         )
-        detailHost.frame = CGRect(origin: .zero, size: size)
-        detailPanel.setContentSize(size)
+        panel.leadOnly = place.leadOnly
+        // 화면 끝에 붙어도 모서리가 상세의 둥근 귀퉁이에 걸치지 않게 한다.
+        let edge = BoxMetrics.cornerRadius + TaskMetrics.tipSide
+        let x = compact.x + BoxGeometry.slotCenterX(index, perRow: compactView.slotsInRow) - place.topLeft.x
+        panel.tip = .init(x: min(max(x, edge), width - edge), isAtBottom: place.isAbove)
+
+        if panel != taskPanel || place.limit != detailLimit {
+            detailScroll = 0
+            taskPanel = panel
+            detailLimit = place.limit
+            layoutDetail()
+        }
+        let height = place.limit ?? panel.height(for: model)
+        let topLeft = work.toScreen(localTopLeft: place.topLeft)
+        detailPanel.setFrameOrigin(CGPoint(
+            x: topLeft.x - BoxMetrics.shadowMargin,
+            y: topLeft.y - height - BoxMetrics.shadowMargin
+        ))
+    }
+
+    /// 화면 읽기가 짚을 칸을 지금 값에 맞춘다. 같은 AI의 칸은 그대로 두어 초점이 끊기지 않게 한다.
+    private func updateSlots() {
+        guard shares != nil else { eventView.slots = []; return }
+        if !model.rows.contains(where: { $0.id == focusedID }) { focusedID = nil }
+        let old = Dictionary(eventView.slots.map { ($0.itemID, $0) }, uniquingKeysWith: { first, _ in first })
+        let perRow = max(1, compactView.slotsInRow)
+        eventView.slots = model.rows.enumerated().map { index, row in
+            let slot = old[row.id] ?? BoxSlotElement(itemID: row.id, box: eventView)
+            slot.slotRect = CGRect(
+                x: CompactMetrics.slotOrigin(index % perRow), y: CompactMetrics.height * CGFloat(index / perRow),
+                width: CompactMetrics.slotWidth, height: CompactMetrics.height
+            )
+            slot.setAccessibilityLabel(CompactRule.accessibilityLabel(for: row))
+            slot.setAccessibilityValue(TaskShareText.spoken(item: row.item, state: share(of: row.item), model: model))
+            slot.onFocus = { [weak self] focused in self?.slotFocusChanged(row.id, focused: focused) }
+            return slot
+        }
+    }
+
+    private func slotFocusChanged(_ id: String, focused: Bool) {
+        if focused {
+            focusedID = id
+            dwellTimer?.invalidate()
+            dwellTimer = nil
+            if detailShown { placeDetail() } else { showDetail() }
+        } else if focusedID == id {
+            focusedID = nil
+            cancelAndHideDetail()
+        }
     }
 
     // MARK: - 마우스
@@ -490,6 +665,12 @@ final class BoxWindowController {
             // 모두 껐을 때는 보일 상세가 없다.
             if inside, !showsEmptyBox, !menuOpen, NSEvent.pressedMouseButtons == 0 { scheduleDetail() }
             else { cancelAndHideDetail() }
+        }
+        eventView.onPointerMoved = { [weak self] in
+            // 열린 뒤 다른 칸으로 옮기면 바로 바꾼다. 아직 안 열렸으면 처음 들어온 때부터 센 것을 기다린다.
+            guard let self, detailShown, focusedID == nil,
+                  let index = pointedIndex(), model.rows[index].id != taskPanel?.item.id else { return }
+            placeDetail()
         }
         eventView.onMouseDown = { [weak self] in
             // 주 버튼을 누르면 곧바로 예정을 취소하고 상세를 치운다.
@@ -552,13 +733,13 @@ final class BoxWindowController {
     /// 화면이 좁아 상세에 높이 제한이 걸렸을 때만, 박스 위 휠로 본문을 민다.
     private func scrollDetail(by delta: CGFloat) {
         guard detailShown, let limit = detailLimit else { return }
-        let range = DetailBoxView.scrollRange(model: model, maxHeight: limit)
+        let range = DetailBoxView.scrollRange(model: model, panel: taskPanel, maxHeight: limit)
         guard range > 0 else { return }
         // 아래로 굴리면(델타 음수) 아래 내용이 보이게 올린다.
         let next = min(max(0, detailScroll - delta), range)
         guard next != detailScroll else { return }
         detailScroll = next
-        detailHost.rootView = DetailBoxView(model: model, maxHeight: limit, scrollOffset: next, drawing: drawing)
+        detailHost.rootView = detailRoot()
     }
 
     private func scheduleDetail() {
@@ -591,8 +772,9 @@ final class BoxWindowController {
     }
 
     private func fade(_ window: NSWindow, to alpha: CGFloat) {
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        guard !reduceMotion else {
+        // 작업별 비중을 켰으면 동작 줄이기와 상관없이 한 번에 바꾼다.
+        let atOnce = shares != nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard !atOnce else {
             window.alphaValue = alpha
             return
         }

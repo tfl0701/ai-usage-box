@@ -15,6 +15,25 @@ enum Settings {
         defaults.set(v, forKey: alwaysOnTopKey)
     }
 
+    static let taskShareKey = "showsTaskShare"
+    static let taskShareNoticeKey = "taskShareNoticeAccepted"
+
+    /// 마우스를 올리면 작업별 비중 보기. 기본 끔.
+    static func taskShare(_ defaults: UserDefaults) -> Bool { defaults.bool(forKey: taskShareKey) }
+
+    /// 켜고 끈다. 처음 켤 때는 `confirm`으로 묻고, 취소하면 끈 채로 둔다.
+    /// - Returns: 바꾼 뒤의 값.
+    @discardableResult
+    static func toggleTaskShare(_ defaults: UserDefaults, confirm: () -> Bool) -> Bool {
+        let next = !taskShare(defaults)
+        if next, !defaults.bool(forKey: taskShareNoticeKey) {
+            guard confirm() else { return false }
+            defaults.set(true, forKey: taskShareNoticeKey)
+        }
+        defaults.set(next, forKey: taskShareKey)
+        return next
+    }
+
     /// 로그인할 때 자동 실행. 기본 끔. 앱 묶음 안에서만 쓸 수 있다.
     static var launchAtLoginAvailable: Bool {
         Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app"

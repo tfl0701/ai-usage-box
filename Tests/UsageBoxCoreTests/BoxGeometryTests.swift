@@ -221,3 +221,51 @@ final class BoxGeometryTests: XCTestCase {
         XCTAssertEqual(BoxGeometry.detailHeight(for: BoxModel(rows: rows)), 405)
     }
 }
+
+/// 작업별 비중을 켠 상세의 칸 고르기와 자리.
+final class TaskDetailPlacementTests: XCTestCase {
+
+    private let box = CGSize(width: 280, height: 38)
+
+    private func place(_ x: CGFloat, _ y: CGFloat, area: CGSize, box: CGSize? = nil) -> BoxGeometry.TaskDetailPlacement {
+        BoxGeometry.taskDetailPlacement(
+            compactTopLeft: CGPoint(x: x, y: y), compactSize: box ?? self.box,
+            width: 292, fullHeight: 400, leadOnlyHeight: 300, workArea: area
+        )
+    }
+
+    func test가장가까운칸을고른다() {
+        func slot(_ x: CGFloat, _ y: CGFloat = 10, count: Int = 4) -> Int? {
+            BoxGeometry.slotIndex(at: CGPoint(x: x, y: y), count: count, perRow: 4)
+        }
+        let center = (0..<4).map { BoxGeometry.slotCenterX($0, perRow: 4) }
+        XCTAssertEqual(center.map { slot($0) }, [0, 1, 2, 3])
+        XCTAssertEqual(slot((center[0] + center[1]) / 2 - 1), 0)
+        XCTAssertEqual(slot((center[0] + center[1]) / 2 + 1), 1)
+        XCTAssertEqual(slot(0), 0, "왼쪽 여백은 첫 칸")
+        XCTAssertEqual(slot(280), 3, "오른쪽 여백은 끝 칸")
+        XCTAssertEqual(slot(center[1], 50, count: 6), 5, "둘째 줄")
+        XCTAssertEqual(slot(center[3], 50, count: 6), 5, "빈칸에서는 마지막 칸")
+        XCTAssertNil(slot(10, count: 0))
+    }
+
+    func test박스가운데에맞춰아래에놓는다() {
+        let p = place(500, 100, area: CGSize(width: 1440, height: 900), box: CGSize(width: 76, height: 38))
+        XCTAssertEqual(p, .init(topLeft: CGPoint(x: 392, y: 144), isAbove: false, leadOnly: false, limit: nil))
+    }
+
+    func test아래가모자라면위로뒤집고화면안으로민다() {
+        let p = place(1160, 860, area: CGSize(width: 1440, height: 900))
+        XCTAssertEqual(p, .init(topLeft: CGPoint(x: 1148, y: 454), isAbove: true, leadOnly: false, limit: nil))
+        XCTAssertEqual(place(0, 100, area: CGSize(width: 1440, height: 900)).topLeft.x, 0)
+    }
+
+    func test둘다모자라면넓은쪽에1위만남긴다() {
+        let below = place(100, 200, area: CGSize(width: 1440, height: 600))
+        XCTAssertEqual(below, .init(topLeft: CGPoint(x: 94, y: 244), isAbove: false, leadOnly: true, limit: nil))
+        let above = place(100, 350, area: CGSize(width: 1440, height: 600))
+        XCTAssertEqual(above, .init(topLeft: CGPoint(x: 94, y: 44), isAbove: true, leadOnly: true, limit: nil))
+        let tiny = place(100, 200, area: CGSize(width: 1440, height: 400))
+        XCTAssertEqual(tiny, .init(topLeft: CGPoint(x: 94, y: 0), isAbove: true, leadOnly: true, limit: 194))
+    }
+}

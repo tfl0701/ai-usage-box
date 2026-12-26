@@ -17,6 +17,10 @@ struct SnapshotScene {
     var reduceTransparency: Bool = false
     /// 뒤에 깔 바탕.
     var backdrop: SnapshotBackdrop = .page
+    /// 가리킨 AI의 작업별 비중. nil이면 기능을 끈 모습이다.
+    var taskPanel: TaskPanel?
+    /// 상세를 박스 위로 뒤집어 그린다.
+    var detailAbove: Bool = false
 }
 
 /// 그림 저장에서 박스 뒤에 깔 바탕.
@@ -164,6 +168,81 @@ enum SnapshotScenes {
 
         default:
             return nil
+        }
+    }
+}
+
+/// 작업별 비중을 켠 상세의 표본. 제목과 폴더 이름, 수는 모두 지어낸 것이다.
+enum TaskShareScenes {
+    static let names = [
+        "task-share",       // 여러 작업
+        "task-one",         // 작업 하나
+        "task-even",        // 고른 비중
+        "task-focus",       // 한 작업에 집중
+        "task-many",        // 다섯 개가 넘어 «기타»로 묶음
+        "task-long",        // 긴 제목
+        "task-untitled",    // 제목 없는 작업
+        "task-folders",     // 코덱스는 폴더별
+        "task-empty",       // 기록 없음
+        "task-none",        // 자료 없음
+        "task-loading",     // 계산 중
+        "task-above",       // 화면 아래쪽이라 위로 뒤집음
+        "task-lead-only",   // 화면이 좁아 1위만
+    ]
+
+    static func rows() -> [ItemRow] {
+        func reading(_ window: LimitWindow, _ percent: Double, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> LimitReading {
+            LimitReading(window: window, usedPercent: percent, resetsAt: SnapshotScenes.local(month, day, hour, minute))
+        }
+        let last = SnapshotScenes.local(12, 25, 13, 10)
+        return [
+            ItemRow(item: UsageItem(.gemini), weekly: reading(.weekly, 32, 12, 31, 12, 27), lastSuccessAt: last),
+            ItemRow(item: UsageItem(.claude), weekly: reading(.weekly, 86, 12, 29, 12, 0), lastSuccessAt: last),
+            ItemRow(item: UsageItem(.codex), weekly: reading(.weekly, 29, 12, 27, 8, 51),
+                    fiveHour: reading(.fiveHour, 98, 12, 25, 17, 8), lastSuccessAt: last),
+            ItemRow(item: UsageItem(.grok), weekly: reading(.weekly, 45, 12, 31, 1, 32), issue: .needsLogin, lastSuccessAt: last),
+        ]
+    }
+
+    static func scene(_ name: String) -> SnapshotScene? {
+        func ready(_ names: [String], _ percents: [Int]) -> TaskShareState {
+            .ready(zip(names, percents).map { TaskShareRow(name: $0, percent: $1) })
+        }
+        /// `slots`는 박스에 켠 칸(앞의 `rows()` 차례).
+        func make(_ slots: [Int], _ provider: Provider, _ state: TaskShareState, transparency: Int, brightness: Int,
+                  leadOnly: Bool = false, above: Bool = false) -> SnapshotScene {
+            SnapshotScene(
+                model: BoxModel(rows: slots.map { rows()[$0] }), showsDetail: true,
+                background: BackgroundSettings(transparency: transparency, brightness: brightness),
+                backdrop: brightness <= 50 ? .black : .page,
+                taskPanel: TaskPanel(item: UsageItem(provider), state: state, leadOnly: leadOnly),
+                detailAbove: above
+            )
+        }
+        let tasks = ["여행 앱 로그인 고치기", "블로그 글 초안", "사진에 날짜 넣기"]
+        let four = ready(tasks + ["기타 4개"], [68, 21, 8, 3])
+        switch name {
+        case "task-share": return make([0, 1, 2, 3], .claude, four, transparency: 80, brightness: 85)
+        case "task-one": return make([1], .claude, ready(tasks, [100]), transparency: 80, brightness: 95)
+        case "task-even": return make([1, 2], .claude, ready(tasks, [34, 33, 33]), transparency: 0, brightness: 20)
+        case "task-focus": return make([1, 2], .claude, ready(tasks, [99, 1]), transparency: 95, brightness: 95)
+        case "task-many":
+            return make([0, 1, 2], .claude, ready(tasks + ["기타 39개"], [26, 18, 12, 44]), transparency: 80, brightness: 20)
+        case "task-long":
+            let long = "여행 앱 로그인 오류 고치기 — 이메일로 로그인한 뒤 지도를 열면 여행 일정이 사라지는 문제"
+            return make([1, 2], .claude, ready([long, tasks[1]], [58, 42]), transparency: 0, brightness: 20)
+        case "task-untitled":
+            return make([1], .claude, ready(["폴더 · 여름 여행", tasks[1]], [78, 22]), transparency: 95, brightness: 95)
+        case "task-folders":
+            return make([1, 2], .codex, ready(["여행 지도", "가계부", "작은 도서관", "기타 4개"], [68, 21, 8, 3]),
+                        transparency: 80, brightness: 20)
+        case "task-empty": return make([0, 1, 2, 3], .claude, .empty, transparency: 95, brightness: 95)
+        case "task-none": return make([0, 1, 2, 3], .gemini, .unavailable, transparency: 80, brightness: 20)
+        case "task-loading": return make([1, 2], .claude, .calculating, transparency: 0, brightness: 95)
+        case "task-above":
+            return make([0, 1, 2], .claude, ready(tasks, [34, 33, 33]), transparency: 95, brightness: 20, above: true)
+        case "task-lead-only": return make([0, 1, 2, 3], .claude, four, transparency: 80, brightness: 85, leadOnly: true)
+        default: return nil
         }
     }
 }

@@ -85,6 +85,9 @@ public enum BoxColor {
     public static var limit: Color { Color(palette.limit) }
     public static var mutedInk: Color { Color(palette.mutedInk) }
     public static var note: Color { Color(palette.symbol) }
+    static var accent: Color { Color(palette.accent) }
+    static var barTrack: Color { Color(palette.barTrack) }
+    static var markTile: Color { Color(palette.markTile) }
 
     public static func fill(for severity: UsageSeverity) -> Color {
         Color(palette.ink(for: severity))
@@ -110,6 +113,29 @@ public enum HoverTiming {
     public static let fade: TimeInterval = 0.090
     /// 끌기로 보는 최소 이동 거리.
     public static let dragThreshold: CGFloat = 3
+}
+
+/// 작업별 비중을 켠 상세의 치수. 폭과 모서리, 줄 높이는 BoxMetrics와 같다.
+enum TaskMetrics {
+    static let topPadding: CGFloat = 15
+    static let markSize: CGFloat = 23
+    static let markOutset: CGFloat = 2     // 그림의 빈 테두리만큼 왼쪽으로 내민다
+    static let markGap: CGFloat = 6
+    static let basisTop: CGFloat = 3
+    static let basisHeight: CGFloat = 20
+    static let basisBottom: CGFloat = 7
+    static let lineHeight: CGFloat = 25
+    static let nameLineHeight: CGFloat = 19
+    static let nameGap: CGFloat = 7
+    static let barWidth: CGFloat = 58
+    static let barHeight: CGFloat = 6
+    static let percentWidth: CGFloat = 43
+    static let noticePadding: CGFloat = 6
+    static let sectionGap: CGFloat = 12
+    static let headerHeight: CGFloat = 32  // 위 선 1 포함
+    static let groupPadding: CGFloat = 1
+    static let bottomPadding: CGFloat = 8
+    static let tipSide: CGFloat = 10
 }
 
 extension Color {

@@ -150,4 +150,51 @@ public enum BoxGeometry {
         }
         return .scroll(CGPoint(x: left, y: 0), height: max(0, roomAbove))
     }
+
+    // MARK: - 작업별 비중을 켠 상세
+
+    /// 박스 안의 점에서 가장 가까운 칸. 좌우 여백은 끝 칸에 넣는다.
+    public static func slotIndex(at point: CGPoint, count: Int, perRow: Int) -> Int? {
+        guard count > 0, perRow > 0 else { return nil }
+        let column = min(max(0, Int((point.x - sidePadding / 2) / slotWidth)), perRow - 1)
+        let row = max(0, Int(point.y / rowHeight))
+        return min(row * perRow + column, count - 1)
+    }
+
+    /// 박스 왼쪽 끝에서 잰 칸의 가운데.
+    public static func slotCenterX(_ index: Int, perRow: Int) -> CGFloat {
+        sidePadding / 2 + slotWidth * (CGFloat(index % max(1, perRow)) + 0.5)
+    }
+
+    public struct TaskDetailPlacement: Sendable, Equatable {
+        public var topLeft: CGPoint
+        /// 박스 위로 뒤집었나.
+        public var isAbove: Bool
+        /// 양쪽 높이가 모자라 1위만 남겨야 하나.
+        public var leadOnly: Bool
+        /// 1위만 남겨도 넘치면 걸 높이 제한.
+        public var limit: CGFloat?
+    }
+
+    /// 박스 가운데에 맞춰 아래, 부족하면 위에 놓는다. 둘 다 모자라면 넓은 쪽에 줄인 것을 놓는다.
+    public static func taskDetailPlacement(
+        compactTopLeft: CGPoint, compactSize: CGSize,
+        width: CGFloat, fullHeight: CGFloat, leadOnlyHeight: CGFloat, workArea: CGSize
+    ) -> TaskDetailPlacement {
+        let roomBelow = workArea.height - (compactTopLeft.y + compactSize.height + gap)
+        let roomAbove = compactTopLeft.y - gap
+        let fits = fullHeight <= max(roomBelow, roomAbove)
+        let isAbove = fullHeight > roomBelow && (fits || roomAbove > roomBelow)
+        let room = max(0, isAbove ? roomAbove : roomBelow)
+        let wanted = fits ? fullHeight : leadOnlyHeight
+        let height = min(wanted, room)
+        let centered = compactTopLeft.x + (compactSize.width - width) / 2
+        return TaskDetailPlacement(
+            topLeft: CGPoint(
+                x: min(max(centered, 0), max(0, workArea.width - width)),
+                y: isAbove ? compactTopLeft.y - gap - height : compactTopLeft.y + compactSize.height + gap
+            ),
+            isAbove: isAbove, leadOnly: !fits, limit: height < wanted ? height : nil
+        )
+    }
 }
