@@ -518,6 +518,250 @@ final class TaskShareScannerTests: XCTestCase {
         XCTAssertEqual(scan(scanner, .gemini), ready(("가", 80), ("나", 20)))
     }
 
+    private var list: URL { url(cli + "/conversation_summaries.db") }
+
+    private func open(_ sql: String = "") -> OpaquePointer? {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(list.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        return db
+    }
+
+    /// 폴더 안 모든 파일의 이름과 내용.
+    private func contents(_ folder: String) throws -> [String: Data] {
+        let names = try FileManager.default.contentsOfDirectory(atPath: url(folder).path).filter { $0 != "brain" }
+        return try Dictionary(uniqueKeysWithValues: names.map { ($0, try Data(contentsOf: url(folder + "/" + $0))) })
+    }
+
+    /// 도구가 방금 적어 아직 옆의 `-wal`에만 있는 대화도 찾고, 세 파일 모두 그대로 둔다.
+    func test아직옮겨적지않은대화도찾는다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, [("z", "[]")])
+        let db = open(#"PRAGMA wal_autocheckpoint=0; INSERT INTO conversation_summaries VALUES ('a', '', '["file:///tmp/가"]')"#)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            BEGIN; UPDATE conversation_summaries SET workspace_uris = '["file:///tmp/나"]';
+            """, nil, nil, nil), SQLITE_OK)
+        let before = try contents(cli)
+        XCTAssertEqual(before.count, 3)
+        XCTAssertEqual(scan(.gemini), ready(("가", 100)))
+        XCTAssertEqual(try contents(cli), before)
+    }
+
+    /// 읽는 사이 본 파일이 바뀌거나 `-wal`이 처음부터 다시 쓰였으면 버리고, `-wal` 뒤에 덧붙기만 했으면 쓴다.
+    func test읽는사이바뀌었는지본다() throws {
+        try agyList(cli, [("a", "가")])
+        let db = open("PRAGMA wal_autocheckpoint=0; UPDATE conversation_summaries SET preview = '하나'")
+        defer { sqlite3_close(db) }
+        func read(_ sql: String) throws -> [String: String]? {
+            try SQLiteCopy(path: XCTUnwrap(LogFolder.path(home: home.path, sub: cli + "/conversation_summaries.db"))) {
+                XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+            }.values("SELECT conversation_id, workspace_uris FROM conversation_summaries WHERE conversation_id = ?", keys: ["a", "b"])
+        }
+        XCTAssertEqual(try read(""), ["a": "가"])
+        XCTAssertEqual(try read("UPDATE conversation_summaries SET workspace_uris = '나'"), ["a": "나"])
+        // 본 파일로 옮겨 적었다.
+        XCTAssertThrowsError(try read("PRAGMA wal_checkpoint(FULL)")) { XCTAssertEqual($0 as? SQLiteCopy.Failure, .changing) }
+        // 다 옮겨 적은 뒤의 첫 쓰기는 -wal을 처음부터 다시 쓴다.
+        XCTAssertThrowsError(try read("UPDATE conversation_summaries SET workspace_uris = '다'")) {
+            XCTAssertEqual($0 as? SQLiteCopy.Failure, .changing)
+        }
+        XCTAssertEqual(try read(""), ["a": "다"])
+    }
+
+    /// 다른 연결이 쉬지 않고 쓰고 옮겨 적는 동안 읽는다. 맞는 답이거나 «이번에는 모름»이어야 하고 틀린 답은 없다.
+    func test쉬지않고쓰는중에읽어도틀리지않는다() throws {
+        try agy(cli, "a", agyLine(1, output: 60))
+        try agy(cli, "b", agyLine(1, output: 40))
+        let rows = [("a", #"["file:///tmp/가"]"#), ("b", #"["file:///tmp/나"]"#)]
+        try agyList(cli, rows)
+        let path = list.path, stop = StopBox(), done = expectation(description: "쓰기 끝")
+        Thread.detachNewThread {
+            var db: OpaquePointer?
+            sqlite3_open(path, &db)
+            sqlite3_exec(db, "PRAGMA wal_autocheckpoint=100; PRAGMA synchronous=OFF", nil, nil, nil)
+            var n = 0
+            while !stop.isSet {
+                n += 1
+                // 앞쪽을 지우고 다시 넣어 트리의 모양을 계속 바꾼다. 두 대화는 늘 있다.
+                var sql = "BEGIN; DELETE FROM conversation_summaries;"
+                for (id, uris) in rows { sql += "INSERT INTO conversation_summaries VALUES ('\(id)', '', '\(uris)');" }
+                for i in 0..<(n % 40) { sql += "INSERT INTO conversation_summaries VALUES ('0\(n)-\(i)', hex(randomblob(900)), '[]');" }
+                stop.failed = stop.failed || sqlite3_exec(db, sql + "COMMIT;", nil, nil, nil) != SQLITE_OK
+                usleep(1000)
+            }
+            sqlite3_close(db)
+            done.fulfill()
+        }
+        var found = 0
+        let end = Date().addingTimeInterval(20)
+        while found < 15, Date() < end {
+            let states = TaskShareScanner(home: home.path).scan([.gemini], now: now, isCancelled: { false })
+            guard let state = states?[.gemini] else { continue }
+            XCTAssertEqual(state, ready(("가", 60), ("나", 40)))
+            found += 1
+        }
+        stop.set()
+        wait(for: [done], timeout: 10)
+        XCTAssertFalse(stop.failed, "읽기가 쓰기를 막지 않는다")
+        XCTAssertGreaterThan(found, 0)
+    }
+
+    private final class StopBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var failed = false
+        var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+        func set() { lock.lock(); value = true; lock.unlock() }
+    }
+
+    /// 어디가 망가졌든 죽거나 멈추지 않고, 원본을 건드리지 않는다.
+    func test망가진목록에도죽지않는다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, (0..<300).map { ("n\($0)", #"["file:///tmp/가"]"#) } + [("a", #"["file:///tmp/가"]"#)])
+        let whole = try Data(contentsOf: list)
+        var seed: UInt64 = 7
+        func random(_ below: Int) -> Int {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Int(seed >> 33) % below
+        }
+        for round in 0..<300 {
+            var data = whole
+            if round % 5 == 0 { data = data.prefix(random(data.count)) }
+            for _ in 0..<(1 + random(40)) where !data.isEmpty {
+                // 절반은 머리글과 페이지 앞머리를 노린다.
+                let at = random(2) == 0 ? random(data.count) : min(data.count - 1, random(data.count) / 4096 * 4096 + random(110))
+                data[at] = UInt8(random(256))
+            }
+            try data.write(to: list)
+            let start = Date()
+            _ = TaskShareScanner(home: home.path).scan([.gemini], now: now, isCancelled: { false })
+            XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+            XCTAssertEqual(try contents(cli), ["conversation_summaries.db": data])
+        }
+    }
+
+    /// `-wal`이 망가졌거나 잘렸으면 온전한 거래까지만 쓴다. 이 대화의 폴더는 세 거래에서 차례로 바뀐다.
+    func test망가진WAL은온전한데까지만쓴다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, [("a", #"["file:///tmp/영"]"#)])
+        let db = open("PRAGMA wal_autocheckpoint=0")
+        for name in ["일", "이", "삼"] {
+            let sql = "UPDATE conversation_summaries SET workspace_uris = '[\"file:///tmp/\(name)\"]'"
+            XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        }
+        let main = try Data(contentsOf: list), wal = try Data(contentsOf: url(cli + "/conversation_summaries.db-wal"))
+        sqlite3_close(db)
+        let frame = 24 + 4096
+        XCTAssertEqual(wal.count, 32 + 3 * frame)
+        func folder(_ wal: Data) throws -> String? {
+            try FileManager.default.removeItem(at: url(cli))
+            try agy(cli, "a", agyLine(1, output: 1))
+            try main.write(to: list)
+            try wal.write(to: url(cli + "/conversation_summaries.db-wal"))
+            defer { XCTAssertEqual(try? contents(cli).count, 2, "옆 파일을 만들지 않는다") }
+            return scan(.gemini).rows.first?.name
+        }
+        XCTAssertEqual(try folder(wal), "삼")
+        XCTAssertEqual(try folder(wal.dropLast(1)), "이", "쓰다 만 마지막 거래")
+        XCTAssertEqual(try folder(Data()), "영")
+        for (at, name) in [(5, "영"), (26, "영"), (32 + 30, "영"), (32 + frame + 9, "일"), (32 + 2 * frame + 500, "이")] {
+            var broken = wal
+            broken[at] ^= 1
+            XCTAssertEqual(try folder(broken), name, "\(at)")
+        }
+    }
+
+    /// 여러 페이지에 걸친 거래의 확정 표시가 아직 없으면 그 페이지는 하나도 쓰지 않는다.
+    func test확정되지않은거래는쓰지않는다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        let old = #"["file:///tmp/가"]"#
+        try agyList(cli, [("a", old)] + (0..<4000).map { ("n\($0)", old) })
+        let db = open("PRAGMA wal_autocheckpoint=0; UPDATE conversation_summaries SET preview = '앞' WHERE conversation_id = 'n1'")
+        let sql = #"UPDATE conversation_summaries SET workspace_uris = '["file:///tmp/나"]'"#
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let main = try Data(contentsOf: list), wal = try Data(contentsOf: url(cli + "/conversation_summaries.db-wal"))
+        sqlite3_close(db)
+        for (data, name) in [(wal, "나"), (wal.dropLast(24 + 4096), "가")] {
+            try main.write(to: list)
+            try data.write(to: url(cli + "/conversation_summaries.db-wal"))
+            XCTAssertEqual(scan(.gemini), ready((name, 100)))
+        }
+    }
+
+    /// 끝나지 않는 조회는 끊는다.
+    func test끝나지않는조회는끊는다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, [], table: "other")
+        sqlite3_close(open("""
+        CREATE VIEW conversation_summaries AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)
+        SELECT CAST(i AS TEXT) || 'x' AS conversation_id, '[]' AS workspace_uris FROM n
+        """))
+        let start = Date()
+        XCTAssertEqual(scan(.gemini), .unavailable)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
+    /// 바뀌는 중이라 읽지 못했으면 그 AI를 빼고 준다. 알던 폴더는 그대로이고 다음에 다시 읽는다.
+    func test바뀌는중이면다음에다시읽는다() throws {
+        try agy(cli, "a", agyLine(1, output: 60))
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#), ("b", #"["file:///tmp/나"]"#)])
+        sqlite3_close(open("PRAGMA journal_mode=DELETE"))
+        let scanner = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scan(scanner, .gemini), ready(("가", 100)))
+        // 쓰다 만 거래의 되돌리기 자료가 옆에 있다.
+        let journal = url(cli + "/conversation_summaries.db-journal")
+        try Data(repeating: 1, count: 600).write(to: journal)
+        XCTAssertEqual(scan(scanner, .gemini), ready(("가", 100)), "모르는 대화가 없으면 목록을 보지 않는다")
+        try agy(cli, "b", agyLine(1, output: 40))
+        XCTAssertEqual(scanner.scan([.gemini, .antigravity], now: now, isCancelled: { false }), [.antigravity: .empty])
+        try FileManager.default.removeItem(at: journal)
+        XCTAssertEqual(scan(scanner, .gemini), ready(("가", 60), ("나", 40)))
+    }
+
+    /// 폴더를 다 아는 AI는 다른 AI의 모르는 대화나 꺼 둔 AI의 대화에 끌려가지 않는다.
+    func test모르는폴더는그것을쓴AI에만영향을준다() throws {
+        let claude = "claude-opus-5-5-medium"
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#)])
+        let scanner = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scan(scanner, .gemini), ready(("가", 100)))
+        try Data("깨진 파일".utf8).write(to: list)
+        try agy(cli, "b", agyLine(1, output: 1, model: claude))
+        XCTAssertEqual(scan(scanner, .gemini), ready(("가", 100)), "꺼 둔 AI의 대화")
+        XCTAssertEqual(scanner.scan([.gemini, .antigravity], now: now, isCancelled: { false }),
+                       [.gemini: ready(("가", 100)), .antigravity: .unavailable])
+    }
+
+    func test폴더칸이비어있어도나머지는나온다() throws {
+        for (id, output) in [("a", 60), ("b", 40)] { try agy(cli, id, agyLine(1, output: output)) }
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#), ("b", "")])
+        sqlite3_close(open("UPDATE conversation_summaries SET workspace_uris = NULL WHERE conversation_id = 'b'"))
+        XCTAssertEqual(scan(.gemini), ready(("가", 60), ("폴더 이름 없음", 40)))
+    }
+
+    func test모델이름의대소문자를가리지않는다() throws {
+        try agy(cli, "a", agyLine(1, output: 10, model: "Gemini-4-Hydrogen") + agyLine(2, output: 10, model: "Claude-Opus-5-5"))
+        try agy(cli, "b", agyLine(1, output: 10, model: "gemini-4-hydrogen") + agyLine(2, output: 10, model: "claude-opus-5-5"))
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#), ("b", #"["file:///tmp/나"]"#)])
+        XCTAssertEqual(scan(.gemini).rows.map(\.percent), [50, 50])
+        XCTAssertEqual(scan(.antigravity).rows.map(\.percent), [50, 50])
+    }
+
+    /// 꺼 둔 AI만 쓴 대화의 폴더는 찾지 않고, 끄면 알던 것도 잊는다.
+    func test켜둔AI의폴더만안다() throws {
+        try agy(cli, "a", agyLine(1, output: 1))
+        try agy(cli, "b", agyLine(1, output: 1, model: "claude-opus-5-5-medium"))
+        try agyList(cli, [("a", #"["file:///tmp/가"]"#), ("b", #"["file:///tmp/나"]"#)])
+        let scanner = TaskShareScanner(home: home.path)
+        _ = scan(scanner, .gemini)
+        XCTAssertEqual(scanner.knownConversations, ["a"])
+        _ = scanner.scan([.gemini, .antigravity], now: now, isCancelled: { false })
+        XCTAssertEqual(scanner.knownConversations, ["a", "b"])
+        _ = scan(scanner, .antigravity)
+        XCTAssertEqual(scanner.knownConversations, ["b"])
+    }
+
     // MARK: - 그록
 
     private func grokUsage(_ turns: [(id: String, hoursAgo: Double, input: Int, cached: Int, output: Int)]) -> String {
@@ -575,7 +819,9 @@ final class TaskShareScannerTests: XCTestCase {
         try grok("a", json(["turns": [["다른 칸": 1]]]), title: "가")
         XCTAssertEqual(scan(.grok), .unavailable)
         try grok("b", grokUsage([("1", 1, 80, 0, 0)]), title: "나")
-        XCTAssertEqual(scan(.grok), ready(("나", 100)), "읽지 못한 것 하나만 뺀다")
+        XCTAssertEqual(scan(.grok), .unavailable, "일부만으로 낸 비중은 보이지 않는다")
+        try FileManager.default.removeItem(at: url(".grok/agent-host/sessions/a"))
+        XCTAssertEqual(scan(.grok), ready(("나", 100)))
         let huge = grokUsage([("1", 1, 80, 0, 0)]).replacingOccurrences(of: ":80", with: ":1e300")
         try grok("c", huge, title: "큰 수")
         XCTAssertEqual(scan(.grok), ready(("나", 100)))
@@ -583,6 +829,28 @@ final class TaskShareScannerTests: XCTestCase {
         try FileManager.default.moveItem(at: url(".grok/agent-host/sessions/b"), to: outside)
         try FileManager.default.createSymbolicLink(at: url(".grok/agent-host/sessions/b"), withDestinationURL: outside)
         XCTAssertNotEqual(scan(.grok), ready(("나", 100)), "링크는 따라가지 않는다")
+    }
+
+    /// 끝난 때가 아직 없는 차례만 빼고, 나머지는 센다.
+    func test그록의끝나지않은차례만뺀다() throws {
+        let whole = grokUsage([("1", 2, 80, 0, 0), ("2", 1, 20, 0, 0)])
+        for open in [#"{"turnId":"3"}"#, #"{"turnId":"3","endedAt":null,"inputTokens":5}"#] {
+            try grok("a", whole.replacingOccurrences(of: #""turns":["#, with: #""turns":[\#(open),"#), title: "가")
+            XCTAssertEqual(scan(.grok), ready(("가", 100)))
+        }
+    }
+
+    func test그록의제목을못읽었으면다시읽는다() throws {
+        try grok("a", grokUsage([("1", 1, 80, 0, 0)]), title: "가")
+        let meta = url(".grok/agent-host/sessions/a/meta.json"), good = try Data(contentsOf: meta)
+        let when = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: meta.path)[.modificationDate] as? Date)
+        try FileHandle(forWritingTo: meta).write(contentsOf: Data("!".utf8))
+        try FileManager.default.setAttributes([.modificationDate: when], ofItemAtPath: meta.path)
+        let scanner = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scan(scanner, .grok), ready(("제목 없는 작업", 100)))
+        try FileHandle(forWritingTo: meta).write(contentsOf: good.prefix(1))
+        try FileManager.default.setAttributes([.modificationDate: when], ofItemAtPath: meta.path)
+        XCTAssertEqual(scan(scanner, .grok), ready(("가", 100)))
     }
 
     func test그록의파일이링크면읽지않는다() throws {

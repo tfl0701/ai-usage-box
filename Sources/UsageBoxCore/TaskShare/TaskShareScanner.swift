@@ -2,6 +2,7 @@ import Foundation
 
 public protocol TaskShareScanning: AnyObject {
     /// 기록을 훑어 AI마다 작업별 비중을 낸다. 멈췄으면 nil.
+    /// 결과에서 빠진 AI는 자료가 바뀌는 중이라 이번에 알 수 없는 것이다. 앞의 값을 두고 다음에 다시 묻는다.
     func scan(_ providers: Set<Provider>, now: Date, isCancelled: () -> Bool) -> [Provider: TaskShareState]?
 }
 
@@ -26,8 +27,7 @@ public final class TaskShareScanner: TaskShareScanning {
 
     private struct AgyRoot {
         var logs: [String: Tracked<AgyLog>] = [:]
-        /// 대화마다의 폴더. 한 번 찾은 것은 다시 묻지 않는다.
-        var folders: [String: String] = [:]
+        var folders = AgyFolders()
     }
 
     private struct GrokSession {
@@ -52,6 +52,9 @@ public final class TaskShareScanner: TaskShareScanning {
     private var grok: [String: GrokSession] = [:]
     /// 마지막 훑기에서 읽은 기록의 바이트(시험과 측정용).
     private(set) var lastBytesRead = 0
+
+    /// 폴더를 알아 둔 안티그래비티 대화(시험용).
+    var knownConversations: Set<String> { Set(agy.values.flatMap(\.folders.known.keys)) }
 
     public init(home: String = NSHomeDirectory()) { self.home = home }
 
@@ -151,8 +154,10 @@ public final class TaskShareScanner: TaskShareScanning {
         _ providers: Set<Provider>, cutoff: TimeInterval, reader: LogReader, isCancelled: () -> Bool
     ) -> [Provider: TaskShareState] {
         var logs: [(log: AgyLog, folder: String?)] = []
-        /// 읽지 못한 폴더가 있는 AI. 일부만으로 낸 비중은 틀린 값이라 보이지 않는다.
+        /// 읽지 못한 것이 있는 AI. 일부만으로 낸 비중은 틀린 값이라 보이지 않는다.
         var broken: Set<Provider> = []
+        /// 바뀌는 중이라 이번에는 알 수 없는 AI.
+        var pending: Set<Provider> = []
         for sub in Self.agyRoots {
             var root = agy.removeValue(forKey: sub) ?? AgyRoot()
             defer { agy[sub] = root }
@@ -163,28 +168,28 @@ public final class TaskShareScanner: TaskShareScanning {
                 make: { AgyLog(parts: $0.parts) }, read: { $0.read($1, since: cutoff) }, forget: { $0.forget(before: cutoff) }
             )
             switch found {
-            case .missing: root.folders = [:]
-            case .unreadable: root.folders = [:]; broken = providers
+            case .missing: root.folders = AgyFolders()
+            case .unreadable: root.folders = AgyFolders(); broken = providers
             case .cancelled: return [:]
             case .logs(let read):
-                let used = read.filter { !$0.uses.isEmpty }
-                let ids = Set(used.map(\.conversation))
-                root.folders = root.folders.filter { ids.contains($0.key) }
-                let unknown = ids.filter { root.folders[$0] == nil }.sorted()
-                if !unknown.isEmpty {
-                    if let path = LogFolder.path(home: home, sub: sub + "/conversation_summaries.db"),
-                       let folders = AgyFolders.find(unknown, database: path) {
-                        root.folders.merge(folders) { $1 }
-                    } else {
-                        broken.formUnion(used.flatMap { $0.uses.values.map(\.provider) })
-                    }
+                // 켜 둔 AI가 쓴 대화만 본다.
+                let used = read.filter { !$0.providers.isDisjoint(with: providers) }
+                guard let path = LogFolder.path(home: home, sub: sub + "/conversation_summaries.db") else { continue }
+                let answer = root.folders.update(Set(used.map(\.conversation)), database: path, isCancelled: isCancelled)
+                let known = root.folders.known
+                if answer != .found {
+                    let affected = used.filter { known[$0.conversation] == nil }.flatMap(\.providers)
+                    if answer == .changing { pending.formUnion(affected) } else { broken.formUnion(affected) }
                 }
-                logs += used.map { ($0, root.folders[$0.conversation]) }
+                logs += used.map { ($0, known[$0.conversation]) }
             }
         }
-        return Dictionary(uniqueKeysWithValues: providers.map {
-            ($0, broken.contains($0) ? .unavailable : TaskShareRanking.state(for: AgyLog.tasks(logs, of: $0)))
-        })
+        var out: [Provider: TaskShareState] = [:]
+        for provider in providers where broken.contains(provider) || !pending.contains(provider) {
+            out[provider] = broken.contains(provider)
+                ? .unavailable : TaskShareRanking.state(for: AgyLog.tasks(logs, of: provider))
+        }
+        return out
     }
 
     // MARK: - 그록
@@ -214,16 +219,15 @@ public final class TaskShareScanner: TaskShareScanning {
             }
             let metaPath = String(file.path.dropLast("usage.json".count)) + "meta.json"
             let meta = FileStamp(path: metaPath)
-            if !session.log.turns.isEmpty, let meta, meta != session.meta, let data = readSmall(metaPath) {
-                session.log.readMeta(data)
+            if !session.log.turns.isEmpty, let meta, meta != session.meta, let data = readSmall(metaPath),
+               session.log.readMeta(data) {
                 session.meta = meta
             }
             grok[file.path] = session
         }
         let ordered = grok.sorted { ($0.value.created, $0.key) < ($1.value.created, $1.key) }
-        let state = TaskShareRanking.state(for: GrokLog.tasks(ordered.map { ($0.key, $0.value.log) }))
-        // 최근 기록이 있는데 하나도 읽지 못했으면 «기록 없음»이 아니다.
-        return failed && state == .empty ? .unavailable : state
+        // 일부만으로 낸 비중은 틀린 값이라 보이지 않는다.
+        return failed ? .unavailable : TaskShareRanking.state(for: GrokLog.tasks(ordered.map { ($0.key, $0.value.log) }))
     }
 
     private func readSmall(_ path: String) -> Data? {

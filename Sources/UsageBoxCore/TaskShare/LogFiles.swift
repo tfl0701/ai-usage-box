@@ -104,10 +104,11 @@ struct FileStamp: Equatable {
         created = LogFolder.seconds(st.st_birthtimespec)
     }
 
-    private static func open(_ path: String) -> (FileStamp, Int32)? {
+    /// 읽기 전용으로 연다. 닫는 것은 부른 쪽의 몫이다. 실패하면 까닭이 `errno`에 있다.
+    static func open(_ path: String) -> (FileStamp, Int32)? {
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
-        guard let stamp = FileStamp(fd) else { close(fd); return nil }
+        guard let stamp = FileStamp(fd) else { close(fd); errno = EINVAL; return nil }
         return (stamp, fd)
     }
 

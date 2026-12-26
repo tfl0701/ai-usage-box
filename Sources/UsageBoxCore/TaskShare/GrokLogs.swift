@@ -15,9 +15,10 @@ struct GrokLog {
     private struct Usage: Decodable {
         struct Turn: Decodable {
             var turnId: String
-            var endedAt: String
-            var inputTokens: Double
-            var outputTokens: Double
+            /// 끝나지 않은 차례에는 없다.
+            var endedAt: String?
+            var inputTokens: Double?
+            var outputTokens: Double?
             var cachedReadTokens: Double?
         }
         var turns: [Turn]
@@ -32,22 +33,27 @@ struct GrokLog {
     /// - Returns: 모양이 달라 읽지 못했으면 거짓. 그때는 앞의 값을 그대로 둔다.
     mutating func readUsage(_ data: Data, since cutoff: TimeInterval) -> Bool {
         guard let usage = try? JSONDecoder().decode(Usage.self, from: data) else { return false }
-        turns = usage.turns.compactMap { turn in
-            guard let at = LogTime.seconds(turn.endedAt) else { return nil }
-            guard at > cutoff else { return nil }
+        var found: [Turn] = []
+        for turn in usage.turns {
+            guard let ended = turn.endedAt else { continue }
+            guard let at = LogTime.seconds(ended), let input = turn.inputTokens, let output = turn.outputTokens else { return false }
+            guard at > cutoff else { continue }
             // 입력에는 캐시에서 읽은 것이, 출력에는 생각한 토큰이 이미 들어 있다.
             let cached = TokenCounts.sane(turn.cachedReadTokens ?? 0)
-            let tokens = TokenCounts(input: max(0, TokenCounts.sane(turn.inputTokens) - cached), cacheRead: cached,
-                                     output: TokenCounts.sane(turn.outputTokens))
-            return Turn(id: turn.turnId, time: at, amount: TokenWeights.grok.amount(tokens))
+            let tokens = TokenCounts(input: max(0, TokenCounts.sane(input) - cached), cacheRead: cached,
+                                     output: TokenCounts.sane(output))
+            found.append(Turn(id: turn.turnId, time: at, amount: TokenWeights.grok.amount(tokens)))
         }
+        turns = found
         return true
     }
 
-    mutating func readMeta(_ data: Data) {
-        guard let meta = try? JSONDecoder().decode(Meta.self, from: data) else { return }
+    /// - Returns: 읽지 못했으면 거짓. 앞의 제목을 그대로 두고 다음에 다시 읽는다.
+    mutating func readMeta(_ data: Data) -> Bool {
+        guard let meta = try? JSONDecoder().decode(Meta.self, from: data) else { return false }
         title = TaskName.clean(meta.title ?? "")
         folder = meta.workspacePaths?.first
+        return true
     }
 
     /// 대화 하나가 작업 하나다. 같은 차례가 다른 대화에 옮겨 적혀 있으면 먼저 만든 쪽에 한 번만 센다.

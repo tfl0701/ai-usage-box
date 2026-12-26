@@ -12,7 +12,9 @@ private final class SpyScanner: TaskShareScanning, @unchecked Sendable {
     let gate: DispatchSemaphore
     let started: DispatchSemaphore
     let waits: Bool
-    private let name: String
+    var name: String
+    /// 이번에 알 수 없다고 할 AI.
+    var unknown: Set<Provider> = []
     private let onEnd: ((_ canceled: Bool) -> Void)?
     private(set) var sawCancel = false
 
@@ -34,7 +36,7 @@ private final class SpyScanner: TaskShareScanning, @unchecked Sendable {
         sawCancel = isCancelled()
         onEnd?(sawCancel)
         // 멈추라는 말을 듣지 못하고 끝까지 간 셈 친다. 받는 쪽이 버려야 한다.
-        return Dictionary(uniqueKeysWithValues: providers.map {
+        return Dictionary(uniqueKeysWithValues: providers.subtracting(unknown).map {
             ($0, .ready([TaskShareRow(name: name, percent: 100)]))
         })
     }
@@ -53,6 +55,20 @@ final class TaskShareCenterTests: XCTestCase {
     /// 직접 추가한 AI. 작업별 자료가 없다.
     private let own = UsageItem(id: "own", name: "나래", letter: "나")
     private let done = TaskShareState.ready([TaskShareRow(name: "지어낸 작업", percent: 100)])
+
+    /// 결과에서 빠진 AI는 앞의 값을 둔다.
+    func test이번에알수없는AI는앞의값을둔다() {
+        let spy = SpyScanner()
+        let center = TaskShareCenter(makeScanner: { spy })
+        center.apply(isOn: true, items: four)
+        pump { center.shares?["claude"] == done }
+        spy.unknown = [.gemini]
+        spy.name = "다음 작업"
+        center.refresh()
+        let next = TaskShareState.ready([TaskShareRow(name: "다음 작업", percent: 100)])
+        pump { center.shares?["claude"] == next }
+        XCTAssertEqual(center.shares, ["gemini": done, "claude": next, "codex": next, "grok": next])
+    }
 
     private func every(_ state: TaskShareState) -> [String: TaskShareState] {
         Dictionary(uniqueKeysWithValues: four.map { ($0.id, state) })
