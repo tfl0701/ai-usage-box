@@ -24,6 +24,8 @@ final class SQLiteCopy {
     static let patience: TimeInterval = 1
 
     /// 버리는 즉시 시스템에 돌려주는 메모리. malloc은 큰 자리를 쥐고 있을 수 있다. 새 자리는 0으로 차 있다.
+    ///
+    /// 자리(`bytes`)만 꺼내 쓰는 동안에는 이 객체가 먼저 버려지지 않게 `withExtendedLifetime`으로 붙든다.
     private final class Block {
         let bytes: UnsafeMutableRawPointer
         let size: Int
@@ -56,7 +58,13 @@ final class SQLiteCopy {
         guard memcmp(bytes, "SQLite format 3", 16) == 0 else { throw Failure.unusable }
         let usesWAL = byte(18) == 2
         if usesWAL, let wal {
-            try overlay(Self.readAll(path + "-wal"), header: wal)
+            let log = try Self.readAll(path + "-wal")
+            do {
+                try withExtendedLifetime(log) { try overlay(log, header: wal) }
+            } catch Failure.unusable where FileStamp(path: path) != stamp {
+                // 읽는 사이 바뀌어 짝이 안 맞은 것이다.
+                throw Failure.changing
+            }
         }
         guard FileStamp(path: path) == stamp, try Self.walHeader(path) == wal else { throw Failure.changing }
         // 되돌리기 자료가 있으면 거래가 끝나지 않은 것이다.
@@ -64,7 +72,7 @@ final class SQLiteCopy {
         // 사본에는 옆 파일이 없다. 머리글의 WAL 표시를 끈다.
         bytes.storeBytes(of: 1, toByteOffset: 18, as: UInt8.self)
         bytes.storeBytes(of: 1, toByteOffset: 19, as: UInt8.self)
-        try openCopy()
+        try withExtendedLifetime(self) { try openCopy() }
     }
 
     deinit { sqlite3_close_v2(db) }
@@ -93,6 +101,11 @@ final class SQLiteCopy {
     /// 열쇠마다 한 줄을 찾아 첫 칸(열쇠와 같아야 한다)과 둘째 칸을 읽는다. 모두 합쳐 `patience`까지만 돈다.
     /// - Returns: 찾은 줄의 둘째 칸. NULL이면 빈 글자다. 조회가 끝까지 돌지 못했으면 nil.
     func values(_ sql: String, keys: [String]) -> [String: String]? {
+        // SQLite는 조회하는 내내 이 객체의 메모리와 이 객체(진행 확인)를 쓴다.
+        withExtendedLifetime(self) { query(sql, keys: keys) }
+    }
+
+    private func query(_ sql: String, keys: [String]) -> [String: String]? {
         deadline = ProcessInfo.processInfo.systemUptime + Self.patience
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
@@ -144,7 +157,7 @@ final class SQLiteCopy {
         defer { close(fd) }
         guard stamp.size >= 32 else { throw Failure.changing }
         guard stamp.size <= off_t(limit), let block = Block(Int(stamp.size)) else { throw Failure.unusable }
-        guard fill(block.bytes, block.size, from: fd) else { throw Failure.changing }
+        guard withExtendedLifetime(block, { fill(block.bytes, block.size, from: fd) }) else { throw Failure.changing }
         return block
     }
 
@@ -188,7 +201,7 @@ final class SQLiteCopy {
         let whole = pages * page
         if whole != size {
             guard whole <= Self.limit, let new = Block(whole) else { throw Failure.unusable }
-            memcpy(new.bytes, bytes, min(size, whole))
+            withExtendedLifetime((new, block)) { _ = memcpy(new.bytes, bytes, min(size, whole)) }
             block = new
         }
         for frame in frames[..<committed] where (1...pages).contains(frame.page) {

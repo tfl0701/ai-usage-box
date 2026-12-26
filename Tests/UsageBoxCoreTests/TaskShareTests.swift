@@ -704,6 +704,12 @@ final class TaskShareScannerTests: XCTestCase {
         XCTAssertThrowsError(try SQLiteCopy(path: XCTUnwrap(LogFolder.path(home: home.path, sub: cli + "/conversation_summaries.db")))) {
             XCTAssertEqual($0 as? SQLiteCopy.Failure, .unusable)
         }
+        // 읽는 사이 바뀐 것이면 짝이 안 맞는 까닭이 그것일 수 있으니 다시 읽는다.
+        XCTAssertThrowsError(try SQLiteCopy(path: XCTUnwrap(LogFolder.path(home: home.path, sub: cli + "/conversation_summaries.db"))) {
+            try? main.write(to: list)
+        }) {
+            XCTAssertEqual($0 as? SQLiteCopy.Failure, .changing)
+        }
         XCTAssertEqual(scan(.gemini), .unavailable)
     }
 
