@@ -1,6 +1,6 @@
 # AI 사용량 박스
 
-> **AI Usage Box** is a small macOS desktop widget that shows how much of your weekly (and 5-hour) limit you have used in Gemini, Claude, Codex and Grok. It asks the command-line tools already installed and signed in on your Mac. The interface is in Korean. Unofficial; not affiliated with any of these companies.
+> **AI Usage Box** is a small macOS desktop widget that shows how much of your weekly (and 5-hour) limit you have used in Gemini, Claude, Codex and Grok. It asks the command-line tools already installed and signed in on your Mac. The interface is in Korean. [Download the app](https://github.com/tfl0701/ai-usage-box/releases/latest) (macOS 14+, not notarized). Unofficial; not affiliated with any of these companies.
 
 제미나이·클로드·코덱스·그록의 **이번 주 쓴 양**을 바탕화면의 작은 박스 하나로 보여 주는 맥 앱이다.
 마우스를 올리면 한도별 사용량과 초기화 시각이 나온다. 원하면 어떤 작업에 많이 썼는지도 볼 수 있다.
@@ -8,12 +8,25 @@
 이 앱에는 로그인 기능이 없다. 이 맥에 이미 설치하고 로그인해 둔 각 회사의 명령줄 도구에
 사용량을 물어보고, 그 답을 보여 준다.
 
-만들면 나오는 파일 이름은 `사용량.app`이고, 메뉴와 화면은 한국어다.
+앱 파일 이름은 `사용량.app`이고, 메뉴와 화면은 한국어다.
+
+## 바로 받기
+
+**[앱 받기](https://github.com/tfl0701/ai-usage-box/releases/latest)** · macOS 14 이상 · 직접 만들 필요 없음
+
+1. 위 링크의 **Assets**에서 이름이 `macos.zip`으로 끝나는 파일을 받아 푼다
+2. `사용량.app`을 응용 프로그램 폴더로 옮기고 두 번 눌러 켠다
+3. 애플 공증을 받지 않은 앱이라 처음에는 맥이 막는다. **시스템 설정 → 개인정보 보호 및 보안**에서
+   **그래도 열기**를 누른다
+
+보고 싶은 AI의 명령줄 도구는 따로 설치하고 로그인해 둬야 한다. 아래 [필요한 것](#필요한-것)에 있다.
+애플 실리콘과 인텔용이 함께 들어 있다. 인텔 맥에서는 아직 실행해 보지 못했다.
+받은 파일이 꺼려지면 소스로 [직접 만들](#직접-만들기) 수 있다.
 
 ## 필요한 것
 
 - macOS 14 이상
-- Swift 6.0 이상. Xcode나 Xcode Command Line Tools에 들어 있다. `swift --version`으로 확인한다
+- 직접 만들 때만: Swift 6.0 이상. Xcode나 Xcode Command Line Tools에 들어 있다. `swift --version`으로 확인한다
 - 보고 싶은 AI의 명령줄 도구와 로그인. **쓰는 것만 있으면 된다**
 
 | AI | 필요한 명령 | 로그인 |
@@ -47,9 +60,9 @@ ChatGPT 앱에 든 `codex`만 있으면 `codex` 자리에 아래 폴더 목록�
 3. `/opt/homebrew/bin`
 4. `/usr/local/bin`
 
-## 만들기
+## 직접 만들기
 
-이 저장소를 내려받은 폴더에서 돌린다. 외부 패키지는 받지 않는다.
+앱을 받았으면 건너뛴다. 이 저장소를 내려받은 폴더에서 돌린다. 외부 패키지는 받지 않는다.
 
 ```sh
 ./build.sh
@@ -68,6 +81,8 @@ ChatGPT 앱에 든 `codex`만 있으면 `codex` 자리에 아래 폴더 목록�
 - 앱은 이 맥에서 ad-hoc으로 서명한다. 애플 개발자 서명이나 공증은 없다
 
 ## 켜기
+
+받은 앱은 응용 프로그램 폴더에서 두 번 눌러 켠다. 직접 만들었으면 이렇게 켠다.
 
 ```sh
 open dist/사용량.app
@@ -175,6 +190,8 @@ Finder에서 두 번 눌러도 된다. Dock에는 나오지 않는다. 계속 �
 지우려면 메뉴의 **추가한 AI 지우기**에서 고른다.
 
 ## 명령줄
+
+아래는 직접 만들었을 때의 명령이다. 앱만 받았으면 `dist/사용량` 대신 이 절 아래쪽의 앱 안 실행 파일을 쓴다.
 
 ```sh
 dist/사용량 --print                          # 켜 둔 AI를 한 번 조회해 글로 출력
