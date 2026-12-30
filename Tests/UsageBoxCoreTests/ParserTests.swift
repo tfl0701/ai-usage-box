@@ -240,6 +240,35 @@ final class GrokParserTests: XCTestCase {
             XCTAssertEqual($0 as? UsageParseError, .outOfRange("usedPercent"))
         }
     }
+
+    func testBillingLine() throws {
+        let json = #"{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":61.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-03-10T21:15:40.374+00:00","end":"2026-03-17T21:15:40.374+00:00"},"prepaidBalance":{"val":0}},"subscription_tier":"Example"}}"#
+        let r = try GrokUsageParser.parse(billingLine: Data(json.utf8))
+        XCTAssertEqual(r.count, 1)
+        XCTAssertEqual(r[0].window, .weekly)
+        XCTAssertEqual(r[0].usedPercent, 61.5, accuracy: 0.0001)
+        XCTAssertEqual(UsageText.resetTime(r[0].resetsAt, timeZone: 서울), "03/18 06:15")
+    }
+
+    func testBillingLineFailures() {
+        let 보기: [(String, UsageParseError)] = [
+            (#"{"id":2,"error":{"code":-32000,"message":"Authentication required"}}"#, .needsLogin),
+            (#"{"id":2,"error":{"code":-32601,"message":"Method not found"}}"#, .badFormat("error")),
+            (#"{"id":2,"result":{}}"#, .missingField("result.config")),
+            (#"{"id":2,"result":{"config":{"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY"}}}}"#,
+             .missingField("creditUsagePercent")),
+            (#"{"id":2,"result":{"config":{"creditUsagePercent":10}}}"#, .missingField("currentPeriod")),
+            (#"{"id":2,"result":{"config":{"creditUsagePercent":10,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_MONTHLY"}}}}"#,
+             .badFormat("currentPeriod.type")),
+            (#"{"id":2,"result":{"config":{"creditUsagePercent":120,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY"}}}}"#,
+             .outOfRange("creditUsagePercent")),
+        ]
+        for (json, want) in 보기 {
+            XCTAssertThrowsError(try GrokUsageParser.parse(billingLine: Data(json.utf8)), json) {
+                XCTAssertEqual($0 as? UsageParseError, want, json)
+            }
+        }
+    }
 }
 
 // MARK: - Gemini

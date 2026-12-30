@@ -19,7 +19,9 @@
 3. 애플 공증을 받지 않은 앱이라 처음에는 맥이 막는다. **시스템 설정 → 개인정보 보호 및 보안**에서
    **그래도 열기**를 누른다
 
-보고 싶은 AI의 명령줄 도구는 따로 설치하고 로그인해 둬야 한다. 아래 [필요한 것](#필요한-것)에 있다.
+제미나이, 코덱스, 클로드는 Gemini·ChatGPT·Claude 맥 앱에 든 도구를 알아서 찾는다. 다만 클로드는 Claude 앱에
+로그인했어도 도구에 한 번 더 로그인해야 한다. 그록은 명령줄 도구를 따로 설치하고 로그인해 둬야 한다.
+아래 [필요한 것](#필요한-것)에 있다.
 애플 실리콘과 인텔용이 함께 들어 있다. 인텔 맥에서는 아직 실행해 보지 못했다.
 받은 파일이 꺼려지면 소스로 [직접 만들](#직접-만들기) 수 있다.
 
@@ -31,8 +33,8 @@
 
 | AI | 필요한 명령 | 로그인 |
 |---|---|---|
-| 제미나이, 안티그래비티 | `agy` | `agy login` |
-| 클로드 | `claude` (Claude Code) | `claude auth login` |
+| 제미나이, 안티그래비티 | `agy`. Gemini 맥 앱에 든 것도 찾는다 | `agy login` |
+| 클로드 | `claude` (Claude Code). Claude 맥 앱에 든 것도 찾는다 | `claude auth login` |
 | 코덱스 | `codex`. ChatGPT 맥 앱에 든 것도 찾는다 | `codex login` |
 | 그록 | `grok` | `grok login` |
 
@@ -46,8 +48,14 @@ codex login status
 claude auth status
 ```
 
-ChatGPT 앱에 든 `codex`만 있으면 `codex` 자리에 아래 폴더 목록의 전체 경로를 쓴다.
+앱에 든 `codex`나 `agy`만 있으면 그 자리에 아래 폴더 목록의 전체 경로를 쓴다.
 `codex`와 `claude`의 두 줄은 사용량이 아니라 로그인 상태를 보여 준다.
+
+Claude 앱에 든 `claude`는 경로에 버전이 들어 있어 바뀐다. 이것만 있으면 아래 한 줄로 로그인한다.
+
+```sh
+"$(ls -t ~/Library/Application\ Support/Claude/claude-code/*/*/claude.app/Contents/MacOS/claude | head -1)" auth login
+```
 
 ### 명령을 찾는 폴더
 
@@ -59,6 +67,11 @@ ChatGPT 앱에 든 `codex`만 있으면 `codex` 자리에 아래 폴더 목록�
 2. `~/.local/bin`
 3. `/opt/homebrew/bin`
 4. `/usr/local/bin`
+5. 따로 설치한 것이 없을 때만 쓰는 자리
+   - 제미나이: `/Applications/Gemini.app/Contents/Helpers/agy`
+   - 클로드: `~/Library/Application Support/Claude/claude-code/` 아래에 Claude 앱이 받아 둔 것 가운데 가장 새 버전
+
+`/Applications` 대신 홈 폴더의 `~/Applications`에 둔 ChatGPT·Gemini 앱에서도 찾는다.
 
 ## 직접 만들기
 
@@ -223,9 +236,9 @@ dist/사용량 --help                           # 나머지 명령과 장면 이
 | AI | 명령 |
 |---|---|
 | 제미나이, 안티그래비티 | `agy usage --json` (둘 다 켜도 한 번만 돌린다) |
-| 클로드 | `claude --safe-mode --no-session-persistence --strict-mcp-config --tools "" -p /usage --output-format json` |
+| 클로드 | `claude --safe-mode --no-session-persistence --strict-mcp-config --tools "" -p /usage --output-format json`. 한도가 나오지 않으면 `claude auth status`로 로그인만 확인 |
 | 코덱스 | `codex app-server`에 `account/rateLimits/read` 요청 |
-| 그록 | `grok usage --json` |
+| 그록 | `grok usage --json`. 이 명령이 답하지 않으면 `grok agent stdio`에 `_x.ai/billing` 요청 |
 
 이 앱의 코드는 로그인 파일이나 키체인을 읽지 않고, 스스로 인터넷에 연결하지도 않는다.
 각 도구는 자기 로그인으로 자기 서버에 연결할 수 있고, 그 도구가 남기는 기록은 도구마다 다르다.

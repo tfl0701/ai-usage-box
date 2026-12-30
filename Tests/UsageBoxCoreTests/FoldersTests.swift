@@ -71,6 +71,29 @@ final class FoldersTests: XCTestCase {
         XCTAssertTrue(GrokCollector().executablePaths.contains("\(CollectorEnvironment.home)/.grok/bin/grok"))
     }
 
+    /// 앱만 설치한 사람도 따로 할 일 없이 쓰게 한다. 앱은 두 응용 프로그램 폴더 어디에나 둘 수 있다.
+    func test맥앱에든도구를두응용프로그램폴더에서찾는다() {
+        let 폴더들 = ["/Applications", "\(CollectorEnvironment.home)/Applications"]
+        for dir in 폴더들 {
+            XCTAssertTrue(AgyJob(wants: []).executablePaths.contains("\(dir)/Gemini.app/Contents/Helpers/agy"), dir)
+            XCTAssertTrue(CodexCollector().executablePaths
+                .contains("\(dir)/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"), dir)
+        }
+    }
+
+    /// 따로 설치한 agy를 쓰던 사람의 도구가 앱에 든 것으로 바뀌면 안 된다.
+    func test따로설치한agy를앱에든것보다먼저쓴다() throws {
+        let paths = AgyJob(wants: []).executablePaths
+        let 설치한것 = CollectorEnvironment.commonFolders().map { "\($0)/agy" }
+        XCTAssertEqual(Array(paths.prefix(설치한것.count)), 설치한것)
+        XCTAssertTrue(paths.dropFirst(설치한것.count).allSatisfy { $0.contains("/Gemini.app/") })
+
+        let 앱에든것 = try 가짜("bundled")
+        let 없는것 = folder.appendingPathComponent("none").path
+        XCTAssertEqual(CollectorEnvironment.firstExecutable([없는것, 앱에든것]), 앱에든것,
+                       "따로 설치한 것이 없으면 앱에 든 것을 쓴다")
+    }
+
     func test이름만준명령도같은폴더부터찾는다() {
         let path = CollectorEnvironment.base()["PATH"] ?? ""
         XCTAssertEqual(path.split(separator: ":").prefix(3).map(String.init),

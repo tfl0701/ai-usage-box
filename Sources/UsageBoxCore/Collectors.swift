@@ -92,10 +92,36 @@ public enum CollectorEnvironment {
     }
 
     /// 도구 하나를 찾을 차례. 그 도구만 쓰는 자리를 먼저 보고, 다음에 공통 폴더를 본다.
+    /// `fallbacks`는 따로 설치한 것이 없을 때만 쓰도록 맨 뒤에 본다.
     public static func candidates(
-        _ name: String, ownPaths: [String] = [], home: String = CollectorEnvironment.home
+        _ name: String, ownPaths: [String] = [], fallbacks: [String] = [],
+        home: String = CollectorEnvironment.home
     ) -> [String] {
-        ownPaths + commonFolders(home: home).map { "\($0)/\(name)" }
+        ownPaths + commonFolders(home: home).map { "\($0)/\(name)" } + fallbacks
+    }
+
+    /// 맥 앱에 함께 들어 있는 도구의 경로. 앱을 둘 수 있는 두 응용 프로그램 폴더를 모두 본다.
+    public static func bundledTool(
+        app: String, path: String, home: String = CollectorEnvironment.home
+    ) -> [String] {
+        ["/Applications", "\(home)/Applications"].map { "\($0)/\(app)/Contents/\(path)" }
+    }
+
+    /// Claude 맥 앱이 내려받아 두고 쓰는 `claude`. 새 버전부터 늘어놓는다.
+    ///
+    /// 폴더 이름에 버전이 들어 있어 Claude 앱이 올라가면 자리가 바뀐다. 그래서 고정 경로로 적지 않고
+    /// 부를 때마다 폴더를 다시 읽는다.
+    /// 보기: claude-code/2.1.358/2e91923ba1d1/claude.app/Contents/MacOS/claude
+    public static func claudeAppTools(home: String = CollectorEnvironment.home) -> [String] {
+        func names(_ dir: String) -> [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).sorted {
+                $0.compare($1, options: .numeric) == .orderedDescending
+            }
+        }
+        let root = "\(home)/Library/Application Support/Claude/claude-code"
+        return names(root).filter { $0.first?.isNumber == true }.flatMap { version in
+            names("\(root)/\(version)").map { "\(root)/\(version)/\($0)/claude.app/Contents/MacOS/claude" }
+        }
     }
 
     /// 첫 번째로 실행할 수 있는 경로.
@@ -161,11 +187,14 @@ public enum AppPaths {
 ///  --strict-mcp-config       바깥 MCP 설정을 무시한다
 /// 여기에 --tools "" 로 도구를 없애고, 빈 중립 폴더에서 stdin 없이 돌린다.
 public struct ClaudeCollector: UsageCollector {
-    public var executablePaths: [String]
+    private let givenPaths: [String]?
 
-    public init(executablePaths: [String]? = nil) {
-        self.executablePaths = executablePaths ?? CollectorEnvironment.candidates("claude")
+    /// 따로 설치한 `claude`가 먼저다. 없으면 Claude 맥 앱에 든 것을 조회할 때마다 새로 찾는다.
+    public var executablePaths: [String] {
+        givenPaths ?? CollectorEnvironment.candidates("claude", fallbacks: CollectorEnvironment.claudeAppTools())
     }
+
+    public init(executablePaths: [String]? = nil) { givenPaths = executablePaths }
 
     public static let arguments = [
         "--safe-mode",
@@ -184,6 +213,7 @@ public struct ClaudeCollector: UsageCollector {
         guard let exe = CollectorEnvironment.firstExecutable(executablePaths) else {
             return .fail(.notInstalled)
         }
+        let deadline = Date().addingTimeInterval(timeout)
         let outcome: CommandOutcome
         do {
             outcome = try CommandRunner.run(
@@ -202,8 +232,29 @@ public struct ClaudeCollector: UsageCollector {
             return .ok(try ClaudeUsageParser.parse(cliJSON: outcome.stdout, now: now))
         } catch {
             // 파싱이 안 되면 stderr의 로그인 문구도 본다.
-            return .fail(failureKind(for: error, stderr: outcome.stderr))
+            let kind = failureKind(for: error, stderr: outcome.stderr)
+            // 로그인이 없어도 `/usage`는 오류 없이 이번 실행의 비용만 답한다. 한도 줄이 없으면 로그인을 물어본다.
+            guard kind != .needsLogin, error as? UsageParseError == .missingField("Current week") else {
+                return .fail(kind)
+            }
+            let signedOut = isSignedOut(exe, timeout: max(1, deadline.timeIntervalSinceNow), cancel: cancel)
+            if cancel.isCancelled { return .stopped() }
+            return .fail(signedOut ? .needsLogin : kind)
         }
+    }
+
+    /// `claude auth status`가 로그인이 없다고 **분명히** 답했나. 읽지 못하면 아니라고 본다.
+    /// 로그인이 없으면 종료 코드가 1이므로 종료 코드는 따지지 않는다.
+    private func isSignedOut(_ exe: String, timeout: TimeInterval, cancel: CommandCancel) -> Bool {
+        guard let outcome = try? CommandRunner.run(
+            executable: exe,
+            arguments: ["auth", "status"],
+            environment: CollectorEnvironment.base(),
+            timeout: timeout,
+            workingDirectory: CollectorEnvironment.neutralDirectory(),
+            cancel: cancel
+        ), let status = try? ParseSupport.json(outcome.stdout) else { return false }
+        return status["loggedIn"] as? Bool == false
     }
 }
 
@@ -218,7 +269,9 @@ public struct CodexCollector: UsageCollector {
         self.executablePaths = executablePaths ?? CollectorEnvironment.candidates(
             "codex",
             // ChatGPT 앱에 함께 들어 있는 codex.
-            ownPaths: ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"]
+            ownPaths: CollectorEnvironment.bundledTool(
+                app: "ChatGPT.app", path: "Resources/codex-cli/bin/codex"
+            )
         )
     }
 
@@ -230,64 +283,101 @@ public struct CodexCollector: UsageCollector {
         guard let exe = CollectorEnvironment.firstExecutable(executablePaths) else {
             return .fail(.notInstalled)
         }
-        if cancel.isCancelled { return .stopped() }
-        // 끝내기·거두기·닫기는 모두 이 스레드가 한다. 바깥에서는 표시만 켠다.
-        var child: ChildProcess?
-        defer { child?.terminateGroup() }   // 끝나든 실패하든 띄운 것을 끈다.
-        do {
-            let c = try ChildProcess(
-                executable: exe,
-                arguments: ["app-server"],
-                environment: CollectorEnvironment.base(),
-                pipeStdin: true,
-                workingDirectory: CollectorEnvironment.neutralDirectory()
-            )
-            child = c
-            c.write(line: #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"usage-box","title":"usage-box","version":"1.0.0"}}}"#)
-            c.write(line: #"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
-            c.write(line: #"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#)
-
-            let deadline = Date().addingTimeInterval(timeout)
-            // 요청하지 않은 알림이 먼저 오므로 id 2 응답이 나올 때까지 줄을 읽는다.
-            //
-            // 기다림을 짧게 쪼갠다. 그래야 «그만» 표시를 본다. 표시만으로는 기다리는
-            // 스레드가 깨지 않으므로(바깥에서 파이프를 닫아 주지 않는다) 0.1초마다
-            // 스스로 확인하는 쪽을 택했다.
-            while Date() < deadline {
-                if cancel.isCancelled { return .stopped() }
-                let slice = min(deadline, Date().addingTimeInterval(0.1))
-                guard let line = c.out.readLine(deadline: slice) else {
-                    // 줄이 없을 뿐인지, 더 나올 게 없는지 가린다.
-                    if c.out.isAtEOF || c.out.isFinished { break }
-                    continue
-                }
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { continue }
-                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-                guard ParseSupport.double(obj["id"]) == 2 else { continue }
-                do {
-                    return .ok(try CodexUsageParser.parse(responseLine: data))
-                } catch {
-                    return .fail(failureKind(for: error, stderr: c.err.drain()))
-                }
-            }
-            // 응답 전에 파이프가 닫혔으면 기다린 게 아니라 그냥 끝난 것이다.
-            // 시간 초과로 치지 말고 종료 실패로 하고, stderr의 로그인 문구를 본다.
-            if c.out.isAtEOF {
-                let errText = String(decoding: c.err.drain(), as: UTF8.self)
-                return .fail(ParseSupport.looksLikeLoginRequired(errText) ? .needsLogin : .exitFailure)
-            }
-            return .fail(.timedOut)
-        } catch let e as UsageParseError {
-            return .fail(e.failureKind)
-        } catch {
-            return .fail(.exitFailure)
+        return askOverStdio(
+            executable: exe, arguments: ["app-server"],
+            requests: [
+                #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"usage-box","title":"usage-box","version":"1.0.1"}}}"#,
+                #"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+                #"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#,
+            ],
+            answerID: 2, timeout: timeout, cancel: cancel
+        ) {
+            try CodexUsageParser.parse(responseLine: $0)
         }
+    }
+}
+
+/// 줄 단위 JSON으로 묻고 답하는 도구에 `requests`를 넣고, 번호가 `answerID`인 답 한 줄을 읽는다.
+/// - Parameter leavesPolitely: 답을 받은 뒤 입력을 닫고 스스로 끝나기를 잠깐 기다린다.
+private func askOverStdio(
+    executable: String,
+    arguments: [String],
+    requests: [String],
+    answerID: Double,
+    timeout: TimeInterval,
+    cancel: CommandCancel,
+    leavesPolitely: Bool = false,
+    parse: (Data) throws -> [LimitReading]
+) -> CollectResult {
+    if cancel.isCancelled { return .stopped() }
+    // 끝내기·거두기·닫기는 모두 이 스레드가 한다. 바깥에서는 표시만 켠다.
+    var child: ChildProcess?
+    var answered = false
+    defer {   // 끝나든 실패하든 띄운 것을 끈다.
+        if answered, leavesPolitely, let child {
+            child.closeStdin()
+            _ = child.wait(deadline: Date().addingTimeInterval(2.0))
+            child.finishOrTerminate()
+            child.closeReaders()
+        } else {
+            child?.terminateGroup()
+        }
+    }
+    do {
+        let c = try ChildProcess(
+            executable: executable,
+            arguments: arguments,
+            environment: CollectorEnvironment.base(),
+            pipeStdin: true,
+            workingDirectory: CollectorEnvironment.neutralDirectory()
+        )
+        child = c
+        for line in requests { c.write(line: line) }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        // 요청하지 않은 알림이 먼저 오므로 그 번호의 응답이 나올 때까지 줄을 읽는다.
+        //
+        // 기다림을 짧게 쪼갠다. 그래야 «그만» 표시를 본다. 표시만으로는 기다리는
+        // 스레드가 깨지 않으므로(바깥에서 파이프를 닫아 주지 않는다) 0.1초마다
+        // 스스로 확인하는 쪽을 택했다.
+        while Date() < deadline {
+            if cancel.isCancelled { return .stopped() }
+            let slice = min(deadline, Date().addingTimeInterval(0.1))
+            guard let line = c.out.readLine(deadline: slice) else {
+                // 줄이 없을 뿐인지, 더 나올 게 없는지 가린다.
+                if c.out.isAtEOF || c.out.isFinished { break }
+                continue
+            }
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { continue }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            guard ParseSupport.double(obj["id"]) == answerID else { continue }
+            answered = true
+            do {
+                return .ok(try parse(data))
+            } catch {
+                return .fail(failureKind(for: error, stderr: c.err.drain()))
+            }
+        }
+        // 응답 전에 파이프가 닫혔으면 기다린 게 아니라 그냥 끝난 것이다.
+        // 시간 초과로 치지 말고 종료 실패로 하고, stderr의 로그인 문구를 본다.
+        if c.out.isAtEOF {
+            let errText = String(decoding: c.err.drain(), as: UTF8.self)
+            return .fail(ParseSupport.looksLikeLoginRequired(errText) ? .needsLogin : .exitFailure)
+        }
+        return .fail(.timedOut)
+    } catch let e as UsageParseError {
+        return .fail(e.failureKind)
+    } catch {
+        return .fail(.exitFailure)
     }
 }
 
 // MARK: - Grok
 
+/// 먼저 `grok usage --json`에 묻는다. 이 명령은 grok의 배경 서비스가 답하는데, grok.com 계정으로
+/// 로그인한 맥에서는 그 서비스가 돌지 않아 «Run /usage inside grok instead»라며 거절하기도 한다.
+/// 그때는 grok의 /usage 화면과 같은 값을 `grok agent stdio`에 묻는다. 대화는 만들지 않는다.
 public struct GrokCollector: UsageCollector {
     public var executablePaths: [String]
 
@@ -302,11 +392,27 @@ public struct GrokCollector: UsageCollector {
     }
 
     public func collect(now: Date, timeout: TimeInterval, cancel: CommandCancel) -> CollectResult {
-        simpleJSONCollect(
+        let deadline = Date().addingTimeInterval(timeout)
+        let first = simpleJSONCollect(
             paths: executablePaths, arguments: ["usage", "--json"],
             timeout: timeout, cancel: cancel
         ) {
             try GrokUsageParser.parse(json: $0)
+        }
+        // 거절은 그냥 실패한 명령으로 보인다. 문구는 바뀔 수 있어 따지지 않는다.
+        guard first.failure == .exitFailure,
+              let exe = CollectorEnvironment.firstExecutable(executablePaths) else { return first }
+        return askOverStdio(
+            executable: exe, arguments: ["agent", "stdio"],
+            requests: [
+                #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"usage-box","version":"1.0.1"}}}"#,
+                #"{"jsonrpc":"2.0","id":2,"method":"_x.ai/billing","params":{}}"#,
+            ],
+            answerID: 2, timeout: max(1, deadline.timeIntervalSinceNow), cancel: cancel,
+            // grok이 로그인 정보를 새로 적는 중에 끊지 않게 한다.
+            leavesPolitely: true
+        ) {
+            try GrokUsageParser.parse(billingLine: $0)
         }
     }
 }
@@ -376,7 +482,11 @@ struct SingleJob: UsageJob {
 struct AgyJob: UsageJob {
     /// 항목 식별자 → 읽을 바구니 id.
     let wants: [(id: String, weekly: String, fiveHour: String)]
-    var executablePaths: [String] = CollectorEnvironment.candidates("agy")
+    var executablePaths: [String] = CollectorEnvironment.candidates(
+        "agy",
+        // Gemini 앱에 함께 들어 있는 agy. 따로 설치한 agy가 있으면 그것을 그대로 쓴다.
+        fallbacks: CollectorEnvironment.bundledTool(app: "Gemini.app", path: "Helpers/agy")
+    )
 
     var itemIDs: [String] { wants.map(\.id) }
 
