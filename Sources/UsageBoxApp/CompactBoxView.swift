@@ -20,6 +20,7 @@ enum CompactMetrics {
     static let markSize: CGFloat = 26
     static let markY: CGFloat = 6
     static let markGap: CGFloat = 3
+    static let mutedOpacity: CGFloat = 0.45
 
     static let valueY: CGFloat = 8
     static let valueLineHeight: CGFloat = 22
@@ -63,6 +64,7 @@ enum CompactColor {
     static var normal: NSColor { NSColor(palette.ink) }
     static var warn: NSColor { NSColor(palette.warn) }
     static var limit: NSColor { NSColor(palette.limit) }
+    static var muted: NSColor { NSColor(palette.mutedInk) }
     static var symbol: NSColor { NSColor(palette.symbol) }
     static var loading: NSColor { NSColor(palette.loading) }
     static var fallbackBackground: NSColor { NSColor(palette.markTile) }
@@ -267,10 +269,18 @@ final class CompactBoxView: NSView {
         var lineWidth: CGFloat = 0
         var lineScale: CGFloat = 1
         var capHeight: CGFloat = 0
+        var opacity: CGFloat = 1
+        var ink = CompactColor.normal
 
         switch state {
-        case .value(let choice):
-            let value = CompactValueText.make(percent: choice.displayPercent, color: CompactColor.ink(for: choice.severity))
+        case .value(let choice), .lastValue(let choice):
+            if case .lastValue = state {
+                opacity = CompactMetrics.mutedOpacity
+                ink = CompactColor.muted
+            } else {
+                ink = CompactColor.ink(for: choice.severity)
+            }
+            let value = CompactValueText.make(percent: choice.displayPercent, color: ink)
             capHeight = value.capHeight
             let made = CTLineCreateWithAttributedString(value.text)
             line = made
@@ -293,6 +303,10 @@ final class CompactBoxView: NSView {
             x: groupX, y: slotY + CompactMetrics.markY,
             width: CompactMetrics.markSize, height: CompactMetrics.markSize
         )
+        let ctx = NSGraphicsContext.current?.cgContext
+        ctx?.saveGState()
+        ctx?.setAlpha(opacity)
+        ctx?.beginTransparencyLayer(auxiliaryInfo: nil)
         if let mark {
             // 뒤집힌 뷰(isFlipped = true)에서는 respectFlipped를 켜야 아이콘이 똑바로 그려진다.
             // 4인자 draw는 respectFlipped: false와 같아서 위아래가 뒤집힌다.
@@ -301,11 +315,13 @@ final class CompactBoxView: NSView {
         } else {
             drawFallbackMark(row.item, in: markBox)
         }
+        ctx?.endTransparencyLayer()
+        ctx?.restoreGState()
 
         let tailX = groupX + CompactMetrics.markSize + CompactMetrics.markGap
 
         switch state {
-        case .value(let choice):
+        case .value(let choice), .lastValue(let choice):
             guard let line else { break }
             drawValue(line: line, capHeight: capHeight, x: tailX, slotY: slotY, scale: lineScale)
             if choice.underlined, let ctx = NSGraphicsContext.current?.cgContext {
@@ -313,7 +329,7 @@ final class CompactBoxView: NSView {
                 GlyphOutline.fill(
                     rect: CGRect(x: tailX, y: slotY + CompactMetrics.underlineY,
                                  width: lineWidth, height: CompactMetrics.underlineHeight),
-                    color: CompactColor.ink(for: choice.severity),
+                    color: ink,
                     rim: CompactColor.rim, outset: 1, in: ctx
                 )
             }

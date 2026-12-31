@@ -120,6 +120,7 @@ enum SnapshotScenes {
 
         case "query-failed":
             rows[2].issue = .queryFailed
+            rows[2].lastKnown = CompactRule.choose(weekly: rows[2].weekly, fiveHour: nil)
             return SnapshotScene(model: BoxModel(rows: rows))
 
         case "needs-login":

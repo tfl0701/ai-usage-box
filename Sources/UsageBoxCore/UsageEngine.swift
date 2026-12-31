@@ -68,13 +68,21 @@ public enum StateMapper {
         // 값도 없고 실패 기록도 없다 = 첫 조회를 기다리는 중.
         let isLoading = state.readings.isEmpty && state.lastFailure == nil
 
+        let lastKnown = issue == .queryFailed
+            ? CompactRule.choose(
+                weekly: weekly.flatMap { $0.isBeforeReset(at: now) ? $0 : nil },
+                fiveHour: fiveHour.flatMap { $0.isBeforeReset(at: now) ? $0 : nil }
+            )
+            : nil
+
         return ItemRow(
             item: item,
             weekly: weekly,
             fiveHour: fiveHour,
             issue: issue,
             lastSuccessAt: state.lastSuccessAt,
-            isLoading: isLoading
+            isLoading: isLoading,
+            lastKnown: lastKnown
         )
     }
 

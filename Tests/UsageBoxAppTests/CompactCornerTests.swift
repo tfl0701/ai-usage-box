@@ -19,11 +19,13 @@ enum Rasterizer {
 
     static func pixels(
         settings: BackgroundSettings,
-        over backdrop: Backdrop
+        over backdrop: Backdrop,
+        rows: [ItemRow] = BackgroundSamples.rows(),
+        fallbackMarks: Bool = true
     ) -> Raster? {
         let scene = SnapshotScene(
-            model: BoxModel(rows: BackgroundSamples.rows()),
-            fallbackMarks: true,
+            model: BoxModel(rows: rows),
+            fallbackMarks: fallbackMarks,
             background: settings,
             backdrop: backdrop.scene
         )
@@ -219,6 +221,40 @@ final class MarkTileTests: XCTestCase {
         for b in stride(from: 0, through: 100, by: 5) {
             let p = BoxPalette.make(BackgroundSettings(transparency: 80, brightness: b))
             XCTAssertEqual(p.markTile.hex, 0x405164, "밝기 \(b)")
+        }
+    }
+}
+
+@MainActor
+final class MutedSlotTests: XCTestCase {
+    private func darkness(_ failure: FailureKind?, fallbackMarks: Bool) throws -> (mark: Double, value: Double) {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let weekly = LimitReading(window: .weekly, usedPercent: 62, resetsAt: now.addingTimeInterval(3600))
+        let state = ProviderState(readings: [weekly], lastSuccessAt: now, lastFailure: failure)
+        let row = StateMapper.row(item: UsageItem(.grok), state: state, now: now, policy: .default)
+        let settings = BackgroundSettings(transparency: 0, brightness: 100)
+        let r = try XCTUnwrap(Rasterizer.pixels(settings: settings, over: .white, rows: [row], fallbackMarks: fallbackMarks))
+        let left = r.boxRect.minX, top = r.boxRect.minY
+        return (
+            r.darkest(in: CGRect(x: left + 12, y: top + 10, width: 16, height: 18)),
+            r.darkest(in: CGRect(x: left + 38, y: top + 8, width: 30, height: 22))
+        )
+    }
+
+    func test조회에실패한칸은아이콘과숫자가함께흐려진다() throws {
+        for fallback in [true, false] {
+            let normal = try darkness(nil, fallbackMarks: fallback)
+            let failed = try darkness(.badOutput, fallbackMarks: fallback)
+            XCTAssertGreaterThan(failed.mark, normal.mark + 50, "글자 아이콘 \(fallback)")
+            XCTAssertGreaterThan(failed.value, normal.value + 30)
+            XCTAssertLessThan(failed.value, 150)
+        }
+    }
+
+    func test로그인이필요한칸의아이콘은흐려지지않는다() throws {
+        for fallback in [true, false] {
+            let normal = try darkness(nil, fallbackMarks: fallback)
+            XCTAssertEqual(try darkness(.needsLogin, fallbackMarks: fallback).mark, normal.mark, accuracy: 1)
         }
     }
 }

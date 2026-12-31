@@ -41,8 +41,7 @@ public enum GrokUsageParser {
 
         if let err = obj["error"] as? [String: Any] {
             let msg = [err["message"], err["data"]].compactMap { $0 as? String }.joined(separator: " ")
-            let signals = ["authentication required", "invalid or expired credentials"]
-            if signals.contains(where: msg.lowercased().contains) || ParseSupport.looksLikeLoginRequired(msg) {
+            if msg.lowercased().contains("authentication required") || ParseSupport.looksLikeLoginRequired(msg) {
                 throw UsageParseError.needsLogin
             }
             throw UsageParseError.badFormat("error")

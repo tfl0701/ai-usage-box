@@ -43,7 +43,7 @@ final class GrokCollectorTests: XCTestCase {
     }
 
     private let 거절 = "echo \"Error: 'grok usage' can't show your plan's usage here yet. Run /usage inside grok instead.\" >&2; exit 1"
-    private let 만료 = #"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error","data":"Billing service error: Invalid or expired credentials (auth_kind=bearer, reason=no auth context)"}}"#
+    private let 갱신막힘 = #"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error","data":"Billing service error: Invalid or expired credentials (auth_kind=bearer, reason=no auth context)"}}"#
     private let 답 = #"{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":9.0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-03-17T21:15:40.374+00:00"}}}}"#
 
     func test명령이답하면그값을쓰고더묻지않는다() throws {
@@ -67,7 +67,7 @@ final class GrokCollectorTests: XCTestCase {
         [ "$1" = usage ] && exit 1
         read -r greeting
         if read -t 1 -r early; then
-          echo '\(만료)'
+          echo '\(갱신막힘)'
           exit 0
         fi
         echo refreshed >> '\(folder.path)/calls'
@@ -82,12 +82,19 @@ final class GrokCollectorTests: XCTestCase {
         XCTAssertEqual(부른것, ["refreshed"])
     }
 
-    func test로그인이만료됐으면로그인필요로둔다() throws {
-        XCTAssertEqual(try 가짜그록(usage: 거절, answer: 만료).collect(now: Date(), timeout: 10).failure, .needsLogin)
+    func test서버가로그인을갱신해주지않으면조회실패로둔다() throws {
+        let r = try 가짜그록(usage: 거절, answer: 갱신막힘).collect(now: Date(), timeout: 10)
+        XCTAssertEqual(r.failure?.issue, .queryFailed)
+    }
+
+    func test서버가사용량을내지못하면조회실패로둔다() throws {
+        let 서버오류 = #"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error","data":"Billing service error: cursor billing: snapshot failed"}}"#
+        let r = try 가짜그록(usage: 거절, answer: 서버오류).collect(now: Date(), timeout: 10)
+        XCTAssertEqual(r.failure?.issue, .queryFailed)
     }
 
     func test로그인이없으면로그인필요로둔다() throws {
-        let 답없음 = #"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}"#
+        let 답없음 = #"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required","data":"Authentication required to fetch billing data"}}"#
         XCTAssertEqual(try 가짜그록(usage: 거절, answer: 답없음).collect(now: Date(), timeout: 10).failure, .needsLogin)
     }
 

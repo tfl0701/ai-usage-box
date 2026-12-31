@@ -106,7 +106,7 @@ final class CompactRuleTests: XCTestCase {
         XCTAssertEqual(CompactRule.state(for: row(issue: .needsLogin)), .symbol(.lock))
     }
 
-    func test요청실패는가위표() {
+    func test남길값이없는요청실패는가위표() {
         XCTAssertEqual(CompactRule.state(for: row(issue: .queryFailed)), .symbol(.cross))
     }
 
@@ -162,5 +162,49 @@ final class CompactStaleTests: XCTestCase {
         XCTAssertEqual(CompactRule.state(for: freshRow),
                        .value(CompactChoice(window: .weekly, displayPercent: 17, severity: .normal, underlined: false)))
         XCTAssertEqual(CompactRule.state(for: staleRow), .symbol(.clock))
+    }
+}
+
+final class CompactLastValueTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func row(_ readings: [LimitReading], _ failure: FailureKind) -> ItemRow {
+        let state = ProviderState(readings: readings, lastSuccessAt: now.addingTimeInterval(-60 * 60), lastFailure: failure)
+        return StateMapper.row(item: UsageItem(.grok), state: state, now: now, policy: .default)
+    }
+
+    private func reading(_ window: LimitWindow, _ percent: Double, resetsIn seconds: TimeInterval?) -> LimitReading {
+        LimitReading(window: window, usedPercent: percent, resetsAt: seconds.map { now.addingTimeInterval($0) })
+    }
+
+    private func last(_ window: LimitWindow, _ percent: Int, _ severity: UsageSeverity, underlined: Bool) -> CompactState {
+        .lastValue(CompactChoice(window: window, displayPercent: percent, severity: severity, underlined: underlined))
+    }
+
+    func test조회실패는마지막값을남긴다() {
+        let failed = row([reading(.weekly, 6, resetsIn: 3600)], .badOutput)
+        XCTAssertEqual(CompactRule.state(for: failed), last(.weekly, 6, .normal, underlined: false))
+        XCTAssertEqual(CompactRule.accessibilityLabel(for: failed), "그록, 조회 실패, 주간, 마지막 값 6% 사용")
+    }
+
+    func test초기화시각을모르면마지막값을남긴다() {
+        XCTAssertEqual(CompactRule.state(for: row([reading(.weekly, 6, resetsIn: nil)], .timedOut)),
+                       last(.weekly, 6, .normal, underlined: false))
+    }
+
+    func test초기화시각이지난값은남기지않는다() {
+        XCTAssertEqual(CompactRule.state(for: row([reading(.weekly, 6, resetsIn: 0)], .badOutput)), .symbol(.cross))
+    }
+
+    func test다섯시간값만초기화됐으면주간값을남긴다() {
+        let weekly = reading(.weekly, 24, resetsIn: 3600)
+        XCTAssertEqual(CompactRule.state(for: row([weekly, reading(.fiveHour, 98, resetsIn: 60)], .badOutput)),
+                       last(.fiveHour, 98, .limit, underlined: true))
+        XCTAssertEqual(CompactRule.state(for: row([weekly, reading(.fiveHour, 98, resetsIn: -60)], .badOutput)),
+                       last(.weekly, 24, .normal, underlined: false))
+    }
+
+    func test로그인필요는마지막값이있어도자물쇠() {
+        XCTAssertEqual(CompactRule.state(for: row([reading(.weekly, 6, resetsIn: 3600)], .needsLogin)), .symbol(.lock))
     }
 }

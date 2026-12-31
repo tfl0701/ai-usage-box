@@ -189,6 +189,10 @@ public struct LimitReading: Codable, Sendable, Equatable {
         self.usedPercent = usedPercent
         self.resetsAt = resetsAt
     }
+
+    public func isBeforeReset(at now: Date) -> Bool {
+        resetsAt.map { now < $0 } ?? true
+    }
 }
 
 /// 항목별 문제 상태. 우선순위는 로그인 필요 → 조회 실패 → 오래된 값 → 정상.
@@ -243,6 +247,7 @@ public struct ItemRow: Sendable, Equatable, Identifiable {
     public var lastSuccessAt: Date?
     /// 값이 한 번도 없고 지금 첫 조회 중.
     public var isLoading: Bool
+    public var lastKnown: CompactChoice?
 
     public var id: String { item.id }
 
@@ -252,7 +257,8 @@ public struct ItemRow: Sendable, Equatable, Identifiable {
         fiveHour: LimitReading? = nil,
         issue: ProviderIssue? = nil,
         lastSuccessAt: Date? = nil,
-        isLoading: Bool = false
+        isLoading: Bool = false,
+        lastKnown: CompactChoice? = nil
     ) {
         self.item = item
         self.weekly = weekly
@@ -260,6 +266,7 @@ public struct ItemRow: Sendable, Equatable, Identifiable {
         self.issue = issue
         self.lastSuccessAt = lastSuccessAt
         self.isLoading = isLoading
+        self.lastKnown = lastKnown
     }
 
     /// 저장된 값이 하나도 없는 줄.

@@ -3,7 +3,7 @@ import Foundation
 /// 평소 칸에 그릴 기호.
 public enum CompactSymbol: String, Sendable, Equatable {
     case lock     // 인증 만료 → 닫힌 자물쇠
-    case cross    // 요청 실패·주간 누락·범위 밖 → 가위표
+    case cross    // 조회 실패인데 남겨 둘 숫자가 없음·주간 누락 → 가위표
     case clock    // 마지막 성공 후 15분 이상 → 시계
     case dots     // 첫 조회 중이고 기록 없음 → 가운데 점 세 개
 }
@@ -27,6 +27,7 @@ public struct CompactChoice: Sendable, Equatable {
 /// 평소 칸 하나가 어떤 모습인지.
 public enum CompactState: Sendable, Equatable {
     case value(CompactChoice)
+    case lastValue(CompactChoice)
     case symbol(CompactSymbol)
 }
 
@@ -57,12 +58,12 @@ public enum CompactRule {
         )
     }
 
-    /// 칸의 모습. 값을 믿을 수 없는 상태가 있으면 숫자보다 기호를 먼저 보인다.
+    /// 칸의 모습. 로그인 필요와 오래된 값은 숫자보다 기호를 먼저 보이고, 조회 실패는 마지막 숫자를 남긴다.
     public static func state(for row: ItemRow) -> CompactState {
         if let issue = row.issue {
             switch issue {
             case .needsLogin: return .symbol(.lock)
-            case .queryFailed: return .symbol(.cross)
+            case .queryFailed: return row.lastKnown.map(CompactState.lastValue) ?? .symbol(.cross)
             case .staleValue: return .symbol(.clock)
             }
         }
@@ -78,6 +79,9 @@ public enum CompactRule {
         case .value(let choice):
             let period = choice.window == .weekly ? "주간" : "5시간"
             return "\(name), \(period), \(choice.displayPercent)% 사용"
+        case .lastValue(let choice):
+            let period = choice.window == .weekly ? "주간" : "5시간"
+            return "\(name), 조회 실패, \(period), 마지막 값 \(choice.displayPercent)% 사용"
         case .symbol(let symbol):
             let label: String
             switch symbol {
