@@ -24,6 +24,11 @@ public struct TaskShareRow: Sendable, Equatable {
     }
 }
 
+public enum TaskShareUnit: Sendable, Equatable {
+    case tokens
+    case requests
+}
+
 /// AI 하나의 작업별 비중.
 public enum TaskShareState: Sendable, Equatable {
     /// 첫 계산이 끝나지 않았다.
@@ -32,11 +37,16 @@ public enum TaskShareState: Sendable, Equatable {
     case empty
     /// 작업별로 나눌 자료가 없는 AI이거나 기록을 읽을 수 없다.
     case unavailable
-    case ready([TaskShareRow])
+    case ready([TaskShareRow], unit: TaskShareUnit = .tokens)
 
     public var rows: [TaskShareRow] {
-        if case .ready(let rows) = self { return rows }
+        if case .ready(let rows, _) = self { return rows }
         return []
+    }
+
+    public var unit: TaskShareUnit {
+        if case .ready(_, let unit) = self { return unit }
+        return .tokens
     }
 
     /// 1위를 강조하나. 혼자이거나 2위보다 5%p 이상 앞설 때만.
@@ -58,20 +68,26 @@ public enum TaskShareState: Sendable, Equatable {
 
 public enum TaskShareText {
     public static let menuTitle = "마우스를 올리면 작업별 비중 보기"
-    public static let basis = "최근 24시간 · 이 맥의 기록으로 추정"
-
-    /// 코덱스와 안티그래비티의 기록에는 제목이 없어 폴더별로 합친다.
-    public static func title(for item: UsageItem) -> String {
-        "\(item.shortName)\(titleTail(for: item))"
+    public static func basis(_ unit: TaskShareUnit = .tokens) -> String {
+        switch unit {
+        case .tokens: return "최근 24시간 · 이 맥의 기록으로 추정"
+        case .requests: return "최근 24시간 · 요청 수로 센 어림값"
+        }
     }
 
-    public static func titleTail(for item: UsageItem) -> String {
-        " 사용량 중 \([.codex, .gemini, .antigravity].contains(item.builtin) ? "폴더" : "작업")별 비중"
+    /// 코덱스와 안티그래비티의 기록에는 제목이 없어 폴더별로 합친다.
+    public static func title(for item: UsageItem, unit: TaskShareUnit = .tokens) -> String {
+        "\(item.shortName)\(titleTail(for: item, unit: unit))"
+    }
+
+    public static func titleTail(for item: UsageItem, unit: TaskShareUnit = .tokens) -> String {
+        if unit == .requests { return " 사용량 중 봇·작업별 비중" }
+        return " 사용량 중 \([.codex, .gemini, .antigravity].contains(item.builtin) ? "폴더" : "작업")별 비중"
     }
 
     /// 화면 읽기용 전체 설명: 작업별 비중 다음에 AI마다의 한도.
     public static func spoken(item: UsageItem, state: TaskShareState, model: BoxModel) -> String {
-        var parts = [title(for: item), basis]
+        var parts = [title(for: item, unit: state.unit), basis(state.unit)]
         if let notice = state.notice { parts.append(notice) }
         parts += state.rows.map { "\($0.name) \($0.percent)%" }
         for row in model.rows {
@@ -94,7 +110,7 @@ public enum TaskShareText {
 enum TaskShareRanking {
     /// 많이 쓴 차례. 같으면 최근에 쓴 것이 먼저다.
     /// 넷까지는 그대로, 다섯부터는 앞의 셋과 «기타 N개»로 줄인다.
-    static func state(for tasks: [TaskAmount]) -> TaskShareState {
+    static func state(for tasks: [TaskAmount], unit: TaskShareUnit = .tokens) -> TaskShareState {
         let used = tasks.filter { $0.amount > 0 && $0.amount.isFinite }.sorted {
             if $0.amount != $1.amount { return $0.amount > $1.amount }
             if $0.lastUsed != $1.lastUsed { return $0.lastUsed > $1.lastUsed }
@@ -110,7 +126,7 @@ enum TaskShareRanking {
             shown.append(("기타 \(rest.count)개", rest.reduce(0) { $0 + $1.amount / top }))
         }
         let percents = wholePercents(shown.map(\.amount))
-        return .ready(zip(shown, percents).map { TaskShareRow(name: $0.name, percent: $1) })
+        return .ready(zip(shown, percents).map { TaskShareRow(name: $0.name, percent: $1) }, unit: unit)
     }
 
     /// 화면에 보일 이름. 이름이 같은 다른 폴더가 함께 보일 때만 윗폴더를 붙인다: `가계부 · 앱`

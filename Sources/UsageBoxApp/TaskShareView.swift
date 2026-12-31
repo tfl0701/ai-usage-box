@@ -81,7 +81,7 @@ struct TaskShareView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             title
-            Text(TaskShareText.basis)
+            Text(TaskShareText.basis(panel.state.unit))
                 .font(.system(size: 13).monospacedDigit())
                 .foregroundStyle(BoxColor.quiet)
                 .frame(height: TaskMetrics.basisHeight)
@@ -111,14 +111,14 @@ struct TaskShareView: View {
                 .accessibilityHidden(true)
             // 이름이 길면 이름만 줄인다. 무엇의 비중인지는 늘 보여야 한다.
             Text(panel.item.shortName).lineLimit(1).truncationMode(.tail)
-            Text(TaskShareText.titleTail(for: panel.item)).fixedSize()
+            Text(TaskShareText.titleTail(for: panel.item, unit: panel.state.unit)).fixedSize()
         }
         .font(.system(size: 16, weight: .bold))
         .tracking(-0.4)
         .foregroundStyle(BoxColor.ink)
         .frame(height: TaskMetrics.markSize)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(TaskShareText.title(for: panel.item))
+        .accessibilityLabel(TaskShareText.title(for: panel.item, unit: panel.state.unit))
     }
 
     @ViewBuilder

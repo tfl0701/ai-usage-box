@@ -183,6 +183,7 @@ enum TaskShareScenes {
         "task-long",        // 긴 제목
         "task-untitled",    // 제목 없는 작업
         "task-folders",     // 코덱스는 폴더별
+        "task-bots",
         "task-empty",       // 기록 없음
         "task-none",        // 자료 없음
         "task-loading",     // 계산 중
@@ -241,6 +242,10 @@ enum TaskShareScenes {
         case "task-folders":
             return make([1, 2], UsageItem(.codex), ready(["여행 지도", "가계부", "작은 도서관", "기타 4개"], [68, 21, 8, 3]),
                         transparency: 80, brightness: 20)
+        case "task-bots":
+            let bots = zip(["그림 봇", "글쓰기 봇", "일정 봇", "기타 5개"], [38, 27, 16, 19])
+            return make([0, 1, 2, 3], UsageItem(.grok), .ready(bots.map { TaskShareRow(name: $0, percent: $1) }, unit: .requests),
+                        transparency: 80, brightness: 85)
         case "task-empty": return make([0, 1, 2, 3], claude, .empty, transparency: 95, brightness: 95)
         case "task-none": return make([0, 1, 2, 4], own, .unavailable, transparency: 80, brightness: 20)
         case "task-loading": return make([1, 2], claude, .calculating, transparency: 0, brightness: 95)

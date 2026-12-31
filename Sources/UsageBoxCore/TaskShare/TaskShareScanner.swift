@@ -37,6 +37,39 @@ public final class TaskShareScanner: TaskShareScanning {
         var log = GrokLog()
     }
 
+    private struct GrokBotFile {
+        var stamp: FileStamp
+        var record: GrokBotRecord
+    }
+
+    private enum GrokReading {
+        case done
+        case unreadable
+        case cancelled
+    }
+
+    private enum GrokTitles: String, CaseIterable {
+        case meta = "meta.json"
+        case summary = "summary.json"
+
+        func list(home: String) -> LogFolder.Listing {
+            switch self {
+            case .meta: return LogFolder.list(home: home, sub: ".grok/agent-host/sessions", each: "usage.json")
+            case .summary:
+                let found = LogFolder.list(home: home, sub: ".grok/sessions", suffix: "/usage.json")
+                guard case .files(let files) = found else { return found }
+                return .files(files.filter { $0.parts.count == 3 })
+            }
+        }
+
+        func read(_ data: Data, into log: inout GrokLog) -> Bool {
+            switch self {
+            case .meta: return log.readMeta(data)
+            case .summary: return log.readSummary(data)
+            }
+        }
+    }
+
     /// 한 기록 폴더를 훑은 결과.
     private enum Found<Log> {
         case logs([Log])
@@ -50,6 +83,7 @@ public final class TaskShareScanner: TaskShareScanning {
     private var codex: [String: Tracked<CodexLog>] = [:]
     private var agy: [String: AgyRoot] = [:]
     private var grok: [String: GrokSession] = [:]
+    private var grokBots: [String: GrokBotFile] = [:]
     /// 마지막 훑기에서 읽은 기록의 바이트(시험과 측정용).
     private(set) var lastBytesRead = 0
 
@@ -66,7 +100,7 @@ public final class TaskShareScanner: TaskShareScanning {
         if !providers.contains(.claude) { claude = [:] }
         if !providers.contains(.codex) { codex = [:] }
         if agyProviders.isEmpty { agy = [:] }
-        if !providers.contains(.grok) { grok = [:] }
+        if !providers.contains(.grok) { grok = [:]; grokBots = [:] }
         let cutoff = now.timeIntervalSince1970 - Self.window
         let reader = LogReader()
         lastBytesRead = 0
@@ -195,19 +229,34 @@ public final class TaskShareScanner: TaskShareScanning {
     // MARK: - 그록
 
     private func scanGrok(cutoff: TimeInterval, isCancelled: () -> Bool) -> TaskShareState {
-        let all: [LogFile]
-        switch LogFolder.list(home: home, sub: ".grok/agent-host/sessions", each: "usage.json") {
-        case .missing: grok = [:]; return .empty
-        case .unreadable: grok = [:]; return .unavailable
-        case .files(let found): all = found
+        let readings = [
+            readGrokSessions(cutoff: cutoff, isCancelled: isCancelled),
+            readGrokBots(cutoff: cutoff, isCancelled: isCancelled),
+        ]
+        if readings.contains(.cancelled) { return .calculating }
+        // 일부만으로 낸 비중은 틀린 값이라 보이지 않는다.
+        if readings.contains(.unreadable) { return .unavailable }
+        let bots = GrokBotRecord.tasks(grokBots.values.map(\.record), since: cutoff)
+        let unit: TaskShareUnit = bots.isEmpty ? .tokens : .requests
+        let ordered = grok.sorted { ($0.value.created, $0.key) < ($1.value.created, $1.key) }
+        return TaskShareRanking.state(for: bots + GrokLog.tasks(ordered.map { ($0.key, $0.value.log) }, by: unit), unit: unit)
+    }
+
+    private func readGrokSessions(cutoff: TimeInterval, isCancelled: () -> Bool) -> GrokReading {
+        var files: [(file: LogFile, titles: GrokTitles)] = []
+        for titles in GrokTitles.allCases {
+            switch titles.list(home: home) {
+            case .missing: continue
+            case .unreadable: grok = [:]; return .unreadable
+            case .files(let found): files += found.filter { $0.modified > cutoff }.map { ($0, titles) }
+            }
         }
-        let files = all.filter { $0.modified > cutoff }
-        let paths = Set(files.map(\.path))
+        let paths = Set(files.map(\.file.path))
         grok = grok.filter { paths.contains($0.key) }
 
         var failed = false
-        for file in files {
-            if isCancelled() { return .calculating }
+        for (file, titles) in files {
+            if isCancelled() { return .cancelled }
             var session = grok[file.path] ?? GrokSession(created: file.created)
             session.created = file.created
             session.log.turns.removeAll { $0.time <= cutoff }
@@ -217,17 +266,50 @@ public final class TaskShareScanner: TaskShareScanning {
                 if let data = readSmall(file.path), session.log.readUsage(data, since: cutoff) { session.usage = usage }
                 else if session.usage == nil { failed = true }
             }
-            let metaPath = String(file.path.dropLast("usage.json".count)) + "meta.json"
+            let metaPath = String(file.path.dropLast("usage.json".count)) + titles.rawValue
             let meta = FileStamp(path: metaPath)
             if !session.log.turns.isEmpty, let meta, meta != session.meta, let data = readSmall(metaPath),
-               session.log.readMeta(data) {
+               titles.read(data, into: &session.log) {
                 session.meta = meta
             }
             grok[file.path] = session
         }
-        let ordered = grok.sorted { ($0.value.created, $0.key) < ($1.value.created, $1.key) }
-        // 일부만으로 낸 비중은 틀린 값이라 보이지 않는다.
-        return failed ? .unavailable : TaskShareRanking.state(for: GrokLog.tasks(ordered.map { ($0.key, $0.value.log) }))
+        return failed ? .unreadable : .done
+    }
+
+    private func readGrokBots(cutoff: TimeInterval, isCancelled: () -> Bool) -> GrokReading {
+        let files: [LogFile]
+        switch LogFolder.list(home: home, sub: GrokBotRecord.folder, suffix: ".kblob") {
+        case .missing: grokBots = [:]; return .done
+        case .unreadable: grokBots = [:]; return .unreadable
+        case .files(let found): files = found
+        }
+        let paths = Set(files.map(\.path))
+        grokBots = grokBots.filter { paths.contains($0.key) }
+
+        var failed = false
+        for file in files {
+            if isCancelled() { return .cancelled }
+            guard let stamp = FileStamp(path: file.path), stamp != grokBots[file.path]?.stamp else { continue }
+            guard let head = FileStamp.readHead(file.path, count: GrokBotRecord.headLength) else {
+                failed = failed || grokBots[file.path] == nil
+                continue
+            }
+            lastBytesRead += head.count
+            switch GrokBotRecord.kind(head: head) {
+            case .other:
+                grokBots[file.path] = GrokBotFile(stamp: stamp, record: .other)
+            case .talk(let bot) where stamp.modified <= cutoff:
+                grokBots[file.path] = GrokBotFile(stamp: stamp, record: .talk(bot: bot, requests: [:]))
+            case .names, .talk:
+                if let data = readSmall(file.path), let record = GrokBotRecord(data) {
+                    grokBots[file.path] = GrokBotFile(stamp: stamp, record: record)
+                } else if grokBots[file.path] == nil {
+                    failed = true
+                }
+            }
+        }
+        return failed ? .unreadable : .done
     }
 
     private func readSmall(_ path: String) -> Data? {

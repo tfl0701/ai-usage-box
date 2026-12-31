@@ -18,8 +18,8 @@ enum LogFolder {
         case unreadable
     }
 
-    /// `home/sub` 아래의 `.jsonl`을 모두 찾는다. 심볼릭 링크는 어느 자리에 있어도 따라가지 않는다.
-    static func list(home: String, sub: String) -> Listing {
+    /// `home/sub` 아래에서 `suffix`로 끝나는 파일을 모두 찾는다. 심볼릭 링크는 어느 자리에 있어도 따라가지 않는다.
+    static func list(home: String, sub: String, suffix: String = ".jsonl") -> Listing {
         guard let root = path(home: home, sub: sub) else { return .missing }
         if let problem = problem(root) { return problem }
         guard let name = strdup(root) else { return .unreadable }
@@ -31,7 +31,7 @@ enum LogFolder {
         while let entry = fts_read(tree) {
             guard Int32(entry.pointee.fts_info) == FTS_F, let stat = entry.pointee.fts_statp else { continue }
             let path = String(cString: entry.pointee.fts_path)
-            guard path.hasSuffix(".jsonl") else { continue }
+            guard path.hasSuffix(suffix) else { continue }
             files.append(LogFile(
                 path: path,
                 parts: path.dropFirst(root.count).split(separator: "/").map(String.init),
@@ -118,6 +118,11 @@ struct FileStamp: Equatable {
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         guard stamp.size <= off_t(limit) else { return nil }
         return try? file.read(upToCount: limit) ?? Data()
+    }
+
+    static func readHead(_ path: String, count: Int) -> Data? {
+        guard let (_, fd) = open(path) else { return nil }
+        return try? FileHandle(fileDescriptor: fd, closeOnDealloc: true).read(upToCount: count) ?? Data()
     }
 }
 

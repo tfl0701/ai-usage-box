@@ -104,6 +104,13 @@ final class TaskShareRankingTests: XCTestCase {
             "그록 사용량 중 작업별 비중", "안티그래비티 사용량 중 폴더별 비중",
         ])
     }
+
+    func test요청수로센비중은어림값이라고말한다() {
+        let state = TaskShareState.ready([TaskShareRow(name: "그림 봇", percent: 100)], unit: .requests)
+        XCTAssertEqual(state.rows.map(\.name), ["그림 봇"])
+        let text = TaskShareText.spoken(item: UsageItem(.grok), state: state, model: BoxModel(rows: []))
+        XCTAssertEqual(text, "그록 사용량 중 봇·작업별 비중. 최근 24시간 · 요청 수로 센 어림값. 그림 봇 100%")
+    }
 }
 
 final class TokenWeightTests: XCTestCase {
@@ -953,6 +960,96 @@ final class TaskShareScannerTests: XCTestCase {
         try FileManager.default.moveItem(at: file, to: outside)
         try FileManager.default.createSymbolicLink(at: file, withDestinationURL: outside)
         XCTAssertEqual(scan(.grok), .empty)
+    }
+
+    private func grokCLI(
+        _ id: String, _ turns: [(hoursAgo: Double, input: Int, cached: Int, output: Int)],
+        title: String?, summary: String? = nil, kind: String = "headless", created: Double = 1
+    ) throws {
+        let sub = ".grok/sessions/%2Ftmp%2F%EA%B0%80%EA%B3%84%EB%B6%80/\(id)/"
+        try write(sub + "usage.json", json(["sessionId": id, "session": ["turnCount": turns.count], "turns": turns.enumerated().map {
+            ["turnNumber": $0.offset + 1, "endedAt": stamp($0.element.hoursAgo).replacingOccurrences(of: "Z", with: "+00:00"),
+             "inputTokens": $0.element.input, "cachedReadTokens": $0.element.cached, "outputTokens": $0.element.output,
+             "cacheCreationTokens": 0, "reasoningTokens": 0, "modelCalls": 1, "primaryModelId": "grok-4.7"] as [String: Any]
+        }]), created: created)
+        var found: [String: Any] = ["info": ["id": id, "cwd": "/tmp/가계부"], "session_kind": kind]
+        found["generated_title"] = title
+        found["session_summary"] = summary
+        try write(sub + "summary.json", json(found))
+    }
+
+    private func grokBots(_ names: [String: String]) throws {
+        try blob("roster.last-roster", ["rows": names.sorted { $0.key < $1.key }.map { ["id": $0.key, "name": $0.value, "isGroup": false] }])
+    }
+
+    private func grokTalk(_ bot: String, _ entries: [(request: String?, hoursAgo: Double)]) throws {
+        try blob("transcript.replicas.\(bot)", ["epochHint": 1, "entries": entries.map { entry in
+            var out: [String: Any] = ["kind": "message", "role": "user", "message": ["text": "본문 \"requestId\":\"가짜\""],
+                                      "timestampMs": (now.timeIntervalSince1970 - entry.hoursAgo * 3600) * 1000]
+            out["requestId"] = entry.request
+            return out
+        }])
+    }
+
+    private func blob(_ key: String, _ value: [String: Any]) throws {
+        let name = key.replacingOccurrences(of: ".", with: "")
+        try write("\(GrokBotRecord.folder)/\(name).kblob",
+                  "\"sand.client.slice.account.someone.\(key)\"\n" + json(["schemaVersion": 1, "value": value]))
+    }
+
+    private func counted(_ rows: (String, Int)...) -> TaskShareState {
+        .ready(rows.map { TaskShareRow(name: $0.0, percent: $0.1) }, unit: .requests)
+    }
+
+    func test그록의새기록폴더도제목별로센다() throws {
+        try grokCLI("a", [(30, 90_000, 0, 90_000), (2, 500, 400, 100)], title: "그림 고치기", summary: "첫 물음")
+        try grokCLI("b", [(3, 200, 0, 100)], title: nil, summary: "첫 물음")
+        XCTAssertEqual(scan(.grok), ready(("그림 고치기", 50), ("첫 물음", 50)))
+        try grokCLI("b", [(3, 200, 0, 100)], title: nil)
+        XCTAssertEqual(scan(.grok).rows.map(\.name).sorted(), ["그림 고치기", "폴더 · 가계부"])
+        try grok("old", grokUsage([("1", 4, 500, 0, 0)]), title: "옛 폴더의 것")
+        XCTAssertEqual(scan(.grok).rows.map(\.name).sorted(), ["그림 고치기", "옛 폴더의 것", "폴더 · 가계부"])
+    }
+
+    func test그록에서갈라한대화와하위작업은두번세지않는다() throws {
+        try grokCLI("a", [(5, 60, 0, 0)], title: "처음 것", created: 5)
+        try grokCLI("b", [(5, 60, 0, 0), (1, 40, 0, 0)], title: "갈라 한 것", created: 4)
+        try grokCLI("c", [(2, 900, 0, 0)], title: "하위 작업", kind: "subagent", created: 3)
+        XCTAssertEqual(scan(.grok), ready(("처음 것", 60), ("갈라 한 것", 40)))
+    }
+
+    func test그록봇은요청수로센다() throws {
+        try grokBots(["1": "그림 봇", "2": "글쓰기 봇", "3": "쉬는 봇"])
+        try grokTalk("1", [("가", 30), ("나", 5), ("나", 4), ("다", 3), ("라", 1), (nil, 1)])
+        try grokTalk("2", [("마", 2)])
+        try grokTalk("3", [("바", 25)])
+        XCTAssertEqual(scan(.grok), counted(("그림 봇", 75), ("글쓰기 봇", 25)))
+        try grokTalk("4", [("사", 1), ("아", 1), ("자", 1), ("차", 1)])
+        XCTAssertEqual(scan(.grok), counted(("이름 없는 봇", 50), ("그림 봇", 38), ("글쓰기 봇", 12)))
+    }
+
+    func test그록봇과명령줄작업을함께쓰면모두요청수로센다() throws {
+        try grokCLI("a", [(2, 9_000_000, 0, 0), (1, 5, 0, 0)], title: "명령줄 작업")
+        XCTAssertEqual(scan(.grok), ready(("명령줄 작업", 100)))
+        try grokBots(["1": "그림 봇"])
+        try grokTalk("1", [("가", 3), ("나", 2), ("다", 1), ("라", 1), ("마", 1), ("바", 1)])
+        XCTAssertEqual(scan(.grok), counted(("그림 봇", 75), ("명령줄 작업", 25)))
+    }
+
+    func test그록봇의기록은바뀔때만다시읽고시간이지나면뺀다() throws {
+        try grokBots(["1": "그림 봇", "2": "글쓰기 봇"])
+        try grokTalk("1", [("가", 20)])
+        try grokTalk("2", [("나", 1)])
+        try blob("ui.other", ["rows": "다른 자료"])
+        let scanner = TaskShareScanner(home: home.path)
+        XCTAssertEqual(scan(scanner, .grok), counted(("글쓰기 봇", 50), ("그림 봇", 50)))
+        XCTAssertEqual(scan(scanner, .grok), counted(("글쓰기 봇", 50), ("그림 봇", 50)))
+        XCTAssertEqual(scanner.lastBytesRead, 0)
+        XCTAssertEqual(scan(scanner, .grok, now: now.addingTimeInterval(5 * 3600)), counted(("글쓰기 봇", 100)))
+        XCTAssertEqual(scan(scanner, .grok, now: now.addingTimeInterval(24 * 3600)), .empty)
+        try write("\(GrokBotRecord.folder)/transcriptreplicas1.kblob", "\"a.transcript.replicas.1\"\n{\"value\":")
+        XCTAssertEqual(scan(scanner, .grok), counted(("글쓰기 봇", 50), ("그림 봇", 50)), "쓰다 만 것이면 앞의 값을 둔다")
+        XCTAssertEqual(scan(.grok), .unavailable, "일부만으로 낸 비중은 보이지 않는다")
     }
 
     /// 한 AI의 기록을 읽지 못해도 나머지의 비중은 나온다.

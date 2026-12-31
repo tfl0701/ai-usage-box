@@ -266,7 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuToggleTaskShare() {
         Settings.toggleTaskShare(defaults) {
             let alert = NSAlert()
-            alert.messageText = "작업 제목과 폴더 이름이 화면에 보여요."
+            alert.messageText = "작업 제목과 폴더 이름, 봇 이름이 화면에 보여요."
             alert.informativeText = "화면을 공유할 때 다른 사람도 볼 수 있어요."
             alert.addButton(withTitle: "켜기")
             alert.addButton(withTitle: "취소")
