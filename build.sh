@@ -10,7 +10,7 @@ cd "$(dirname "$0")"
 APP_NAME="사용량"
 EXEC_NAME="UsageBox"   # 안쪽 실행파일 이름만 영문이다(아래 «서명» 주석).
 BUNDLE_ID="io.github.tfl0701.usagebox"
-VERSION="1.0.1"
+VERSION="1.0.2"
 DIST="$PWD/dist"
 
 usage() { echo "쓰기: $0 [--out <폴더>] [--bundle-id <아이디>]"; }
