@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var backgroundWindow: BackgroundWindowController?
     /// 작업별 비중. 메뉴에서 켜야만 기록을 읽는다.
     private let taskShare = TaskShareCenter()
+    private lazy var updater = AppUpdater(defaults: defaults) { [weak self] in self?.isIdle ?? false }
 
     override init() {
         let store = ItemConfigStore(defaults: .standard)
@@ -59,6 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         startTimer()
         startDisplayTimer()
+        Settings.restoreLaunchAtLogin(defaults)
+        updater.checkIfDue()
 
         // «투명도 줄이기»가 바뀌면 다시 읽어 바로 반영한다. 저장값은 건드리지 않는다.
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -130,7 +133,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         await refresh()
     }
 
+    private var isIdle: Bool {
+        addWindow == nil && NSApp.modalWindow == nil && controller?.menuOpen != true && backgroundWindow?.isOpen != true
+    }
+
     private func refreshNow() {
+        updater.checkIfDue()
         taskShare.refresh()
         Task { await self.refresh() }
     }
@@ -221,6 +229,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         login.state = Settings.launchAtLogin ? .on : .off
         login.isEnabled = Settings.launchAtLoginAvailable
         menu.addItem(login)
+
+        let update = NSMenuItem(title: updater.menuTitle, action: #selector(menuToggleUpdate), keyEquivalent: "")
+        update.target = self
+        update.state = updater.isAvailable && Settings.autoUpdate(defaults) ? .on : .off
+        update.isEnabled = updater.isAvailable
+        menu.addItem(update)
 
         menu.addItem(.separator())
 
@@ -355,6 +369,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.runModal()
         }
         sender.state = Settings.launchAtLogin ? .on : .off
+    }
+
+    @objc private func menuToggleUpdate(_ sender: NSMenuItem) {
+        let next = !Settings.autoUpdate(defaults)
+        Settings.setAutoUpdate(next, defaults)
+        sender.state = next ? .on : .off
+        if next { updater.checkNow() }
     }
 
     @objc private func menuQuit() { NSApp.terminate(nil) }

@@ -112,6 +112,8 @@ final class BackgroundWindowController: NSObject, NSWindowDelegate {
     private var window: NSPanel?
     private let model: BackgroundModel
 
+    var isOpen: Bool { window != nil }
+
     init(model: BackgroundModel) {
         self.model = model
         super.init()

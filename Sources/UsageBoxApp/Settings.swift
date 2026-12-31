@@ -34,6 +34,23 @@ enum Settings {
         return next
     }
 
+    static let autoUpdateKey = "updatesAutomatically"
+    static let restoreLaunchAtLoginKey = "restoresLaunchAtLogin"
+
+    static func autoUpdate(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: autoUpdateKey) == nil || defaults.bool(forKey: autoUpdateKey)
+    }
+
+    static func setAutoUpdate(_ v: Bool, _ defaults: UserDefaults) { defaults.set(v, forKey: autoUpdateKey) }
+
+    static func rememberLaunchAtLogin(_ defaults: UserDefaults) { defaults.set(true, forKey: restoreLaunchAtLoginKey) }
+
+    static func restoreLaunchAtLogin(_ defaults: UserDefaults) {
+        guard defaults.bool(forKey: restoreLaunchAtLoginKey) else { return }
+        defaults.removeObject(forKey: restoreLaunchAtLoginKey)
+        if !launchAtLogin { setLaunchAtLogin(true) }
+    }
+
     /// 로그인할 때 자동 실행. 기본 끔. 앱 묶음 안에서만 쓸 수 있다.
     static var launchAtLoginAvailable: Bool {
         Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app"
