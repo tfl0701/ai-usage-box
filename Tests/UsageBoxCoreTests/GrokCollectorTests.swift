@@ -43,6 +43,7 @@ final class GrokCollectorTests: XCTestCase {
     }
 
     private let 거절 = "echo \"Error: 'grok usage' can't show your plan's usage here yet. Run /usage inside grok instead.\" >&2; exit 1"
+    private let 만료 = #"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error","data":"Billing service error: Invalid or expired credentials (auth_kind=bearer, reason=no auth context)"}}"#
     private let 답 = #"{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":9.0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-03-17T21:15:40.374+00:00"}}}}"#
 
     func test명령이답하면그값을쓰고더묻지않는다() throws {
@@ -57,6 +58,32 @@ final class GrokCollectorTests: XCTestCase {
         XCTAssertEqual(r.readings?.first?.usedPercent, 9)
         XCTAssertNil(r.failure)
         XCTAssertEqual(부른것, ["usage --json", "agent stdio", "done"], "답을 받은 뒤 스스로 끝날 틈을 준다")
+    }
+
+    func test인사답을받기전에는사용량을묻지않는다() throws {
+        let url = folder.appendingPathComponent("grok")
+        try """
+        #!/bin/sh
+        [ "$1" = usage ] && exit 1
+        read -r greeting
+        if read -t 1 -r early; then
+          echo '\(만료)'
+          exit 0
+        fi
+        echo refreshed >> '\(folder.path)/calls'
+        echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+        read -r question
+        echo '\(답)'
+
+        """.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        let r = GrokCollector(executablePaths: [url.path]).collect(now: Date(), timeout: 10)
+        XCTAssertEqual(r.readings?.first?.usedPercent, 9)
+        XCTAssertEqual(부른것, ["refreshed"])
+    }
+
+    func test로그인이만료됐으면로그인필요로둔다() throws {
+        XCTAssertEqual(try 가짜그록(usage: 거절, answer: 만료).collect(now: Date(), timeout: 10).failure, .needsLogin)
     }
 
     func test로그인이없으면로그인필요로둔다() throws {

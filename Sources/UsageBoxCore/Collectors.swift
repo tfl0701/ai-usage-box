@@ -307,6 +307,7 @@ private func askOverStdio(
     timeout: TimeInterval,
     cancel: CommandCancel,
     leavesPolitely: Bool = false,
+    greetingID: Double? = nil,
     parse: (Data) throws -> [LimitReading]
 ) -> CollectResult {
     if cancel.isCancelled { return .stopped() }
@@ -332,7 +333,8 @@ private func askOverStdio(
             workingDirectory: CollectorEnvironment.neutralDirectory()
         )
         child = c
-        for line in requests { c.write(line: line) }
+        let opening = greetingID == nil ? requests.count : 1
+        for line in requests.prefix(opening) { c.write(line: line) }
 
         let deadline = Date().addingTimeInterval(timeout)
         // 요청하지 않은 알림이 먼저 오므로 그 번호의 응답이 나올 때까지 줄을 읽는다.
@@ -351,7 +353,12 @@ private func askOverStdio(
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { continue }
             guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            guard ParseSupport.double(obj["id"]) == answerID else { continue }
+            let id = ParseSupport.double(obj["id"])
+            if let greetingID, id == greetingID, obj["method"] == nil {
+                for line in requests.dropFirst(opening) { c.write(line: line) }
+                continue
+            }
+            guard id == answerID else { continue }
             answered = true
             do {
                 return .ok(try parse(data))
@@ -410,7 +417,8 @@ public struct GrokCollector: UsageCollector {
             ],
             answerID: 2, timeout: max(1, deadline.timeIntervalSinceNow), cancel: cancel,
             // grok이 로그인 정보를 새로 적는 중에 끊지 않게 한다.
-            leavesPolitely: true
+            leavesPolitely: true,
+            greetingID: 1
         ) {
             try GrokUsageParser.parse(billingLine: $0)
         }
